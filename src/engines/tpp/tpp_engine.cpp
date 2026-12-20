@@ -101,7 +101,7 @@ void __fastcall hooked_look(void* outer, float* q) {
             uintptr_t cur = slot.load(std::memory_order_relaxed);
             if (cur == o) break;
             if (cur == 0 && slot.compare_exchange_strong(cur, o)) {
-                log("tpp: look called for outer %p (camera controller %p)", outer, reinterpret_cast<void*>(g_controller.load()));
+                log("tpp: look called for outer %p", outer);
                 break;
             }
         }
