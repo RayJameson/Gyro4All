@@ -150,30 +150,52 @@ void rotate_camera(float q[4], float yaw, float pitch) {
     for (int i = 0; i < 4; ++i) q[i] = out[i];
 }
 
-// Player2CameraController::UpdateCamera (+0x1115ED0): at its start it composes the look-input delta quaternion at
-// this+0x1b0 into the camera orientation (+0xb0, and +0xc0), and everything after (camera arm, target, final view)
-// derives from those. Appending the gyro delta there makes the game move the whole camera (position and view) with
-// the gyro instead of only turning the rendered view.
+// Player2CameraController::UpdateCamera (+0x1115ED0): at entry it composes the look-input delta quaternion at
+// this+0x1b0 into its two persistent orientation states (+0xb0 and +0xc0), and everything after (camera arm, target,
+// final view) derives from those. Right-multiply the gyro delta into +0xb0/+0xc0 before calling the game's update,
+// so the game computes position and view with it. (+0x1b0 itself may persist across frames: writing there re-applied
+// the delta every frame and tumbled the camera.)
 constexpr const char* kUpdatePattern = "4C 8B DC 49 89 5B 18 55 56 57 41 54 41 57 49 8D AB F8 FA FF FF 48 81 EC";
-constexpr uintptr_t kDeltaOff = 0x1B0;  // per-frame look-input delta quaternion (float x,y,z,w)
+constexpr uintptr_t kOrientOff = 0xB0;  // camera orientation quaternion (float x,y,z,w)
+constexpr uintptr_t kBasisOff = 0xC0;   // second orientation state the input delta also turns
+constexpr uintptr_t kDeltaOff = 0x1B0;  // look-input delta quaternion (diagnostic only)
 std::atomic<ULONGLONG> g_last_update{0};  // GetTickCount64 of the last UpdateCamera call (gameplay camera active)
+std::atomic<uintptr_t> g_last_self{0};
+std::atomic<ULONGLONG> g_next_update_log{0};
 
 using UpdateFn = void(__fastcall*)(void* self);
 UpdateFn g_original_update = nullptr;
 
+void log_update(void* self, uintptr_t ctrl) {
+    const ULONGLONG now = GetTickCount64();
+    ULONGLONG next = g_next_update_log.load(std::memory_order_relaxed);
+    if (now < next || !g_next_update_log.compare_exchange_strong(next, now + 2000)) return;
+    float d0[4] = {}, b0[4] = {}, c0[4] = {};
+    mem::rd(ctrl + kDeltaOff, d0);
+    mem::rd(ctrl + kOrientOff, b0);
+    mem::rd(ctrl + kBasisOff, c0);
+    log("tpp: update self=%p tid=%lu | delta=(%.3f %.3f %.3f %.3f) b0=(%.3f %.3f %.3f %.3f) c0=(%.3f %.3f %.3f %.3f)",
+        self, GetCurrentThreadId(), d0[0], d0[1], d0[2], d0[3], b0[0], b0[1], b0[2], b0[3], c0[0], c0[1], c0[2], c0[3]);
+}
+
 void __fastcall hooked_update(void* self) {
     g_last_update.store(GetTickCount64(), std::memory_order_relaxed);
+    const uintptr_t ctrl = reinterpret_cast<uintptr_t>(self);
+    if (g_last_self.exchange(ctrl) != ctrl)
+        log("tpp: camera update controller %p on thread %lu", self, GetCurrentThreadId());
     const double yaw = g_dyaw.exchange(0.0);
     const double pitch = g_dpitch.exchange(0.0);
-    const uintptr_t ctrl = reinterpret_cast<uintptr_t>(self);
-    if ((yaw != 0.0 || pitch != 0.0) && ctrl) {
+    if (ctrl && (yaw != 0.0 || pitch != 0.0)) {
         float delta[4], q[4], out[4];
         gyro_delta(static_cast<float>(yaw), static_cast<float>(pitch), delta);
-        if (mem::rd(ctrl + kDeltaOff, q)) {
-            quat_mul(q, delta, out);  // right-multiply: the input delta is in the camera's local frame
-            mem::guarded_store(ctrl + kDeltaOff, out, sizeof out);
+        for (const uintptr_t off : {kOrientOff, kBasisOff}) {
+            if (mem::rd(ctrl + off, q)) {
+                quat_mul(q, delta, out);  // right-multiply: the input delta is in the camera's local frame
+                mem::guarded_store(ctrl + off, out, sizeof out);
+            }
         }
     }
+    if (ctrl) log_update(self, ctrl);
     g_original_update(self);
 }
 
