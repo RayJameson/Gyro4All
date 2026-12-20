@@ -64,21 +64,27 @@ void __fastcall hooked_update(void* self) {
         log("tpp: camera update controller %p on thread %lu", self, GetCurrentThreadId());
     }
     const ULONGLONG now = GetTickCount64();
-    float d[4] = {};
-    if (ctrl) mem::rd(ctrl + kDeltaOff, d);
-    // Re-arm the watch while the look delta is not identity (the camera is actually turning), so a window lands on
-    // the input code that writes it instead of the idle menu camera. Requests are dropped while armed, so this
-    // keeps back-to-back windows going.
-    const bool turned = d[0] * d[0] + d[1] * d[1] + d[2] * d[2] > 1e-8f;
-    if (turned) {
-        ULONGLONG next = g_next_request.load(std::memory_order_relaxed);
-        if (now >= next && g_next_request.compare_exchange_strong(next, now + 2000))
-            writewatch::request("cam+1b0", 15, "tpp: who writes the look delta while the camera turns");
+    float d[4] = {}, b[4] = {}, c[4] = {}, f[4] = {};
+    if (ctrl) {
+        mem::rd(ctrl + kDeltaOff, d);
+        mem::rd(ctrl + 0xB0, b);
+        mem::rd(ctrl + 0xC0, c);
+        mem::rd(ctrl + 0xD0, f);
+    }
+    // Keep a watch armed during gameplay (the delta often reads identity between input updates, so it can't gate
+    // this): alternate between the look-delta field and the orientation state it feeds. Requests are dropped while
+    // armed, so the next one arms when a window ends.
+    ULONGLONG req = g_next_request.load(std::memory_order_relaxed);
+    if (now >= req && g_next_request.compare_exchange_strong(req, now + 30000)) {
+        const bool delta = (req / 30000) % 2 == 0;
+        writewatch::request(delta ? "cam+1b0" : "cam+b0", 28,
+                            delta ? "tpp: who writes the look delta" : "tpp: who writes the camera orientation");
     }
     ULONGLONG next = g_next_update_log.load(std::memory_order_relaxed);
     if (ctrl && now >= next && g_next_update_log.compare_exchange_strong(next, now + 2000)) {
-        log("tpp: update self=%p tid=%lu turned=%d delta=(%.3f %.3f %.3f %.3f)", self, GetCurrentThreadId(), int(turned),
-            d[0], d[1], d[2], d[3]);
+        log("tpp: update self=%p tid=%lu 1b0=(%.3f %.3f %.3f %.3f) b0=(%.3f %.3f %.3f %.3f) c0=(%.3f %.3f %.3f %.3f) d0=(%.3f %.3f %.3f %.3f)",
+            self, GetCurrentThreadId(), d[0], d[1], d[2], d[3], b[0], b[1], b[2], b[3], c[0], c[1], c[2], c[3], f[0],
+            f[1], f[2], f[3]);
     }
     g_original_update(self);
 }
