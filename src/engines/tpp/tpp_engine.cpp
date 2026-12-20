@@ -56,19 +56,29 @@ using UpdateFn = void(__fastcall*)(void* self);
 UpdateFn g_original_update = nullptr;
 std::atomic<uintptr_t> g_controller{0};
 std::atomic<ULONGLONG> g_next_update_log{0};
+std::atomic<ULONGLONG> g_next_request{0};
 
 void __fastcall hooked_update(void* self) {
     const uintptr_t ctrl = reinterpret_cast<uintptr_t>(self);
     if (g_controller.exchange(ctrl) != ctrl) {
         log("tpp: camera update controller %p on thread %lu", self, GetCurrentThreadId());
-        writewatch::request("cam+1b0", 8, "tpp: who writes the look delta");
     }
     const ULONGLONG now = GetTickCount64();
+    float d[4] = {};
+    if (ctrl) mem::rd(ctrl + kDeltaOff, d);
+    // Re-arm the watch while the look delta is not identity (the camera is actually turning), so a window lands on
+    // the input code that writes it instead of the idle menu camera. Requests are dropped while armed, so this
+    // keeps back-to-back windows going.
+    const bool turned = d[0] * d[0] + d[1] * d[1] + d[2] * d[2] > 1e-8f;
+    if (turned) {
+        ULONGLONG next = g_next_request.load(std::memory_order_relaxed);
+        if (now >= next && g_next_request.compare_exchange_strong(next, now + 2000))
+            writewatch::request("cam+1b0", 15, "tpp: who writes the look delta while the camera turns");
+    }
     ULONGLONG next = g_next_update_log.load(std::memory_order_relaxed);
     if (ctrl && now >= next && g_next_update_log.compare_exchange_strong(next, now + 2000)) {
-        float d[4] = {};
-        mem::rd(ctrl + kDeltaOff, d);
-        log("tpp: update self=%p tid=%lu delta=(%.3f %.3f %.3f %.3f)", self, GetCurrentThreadId(), d[0], d[1], d[2], d[3]);
+        log("tpp: update self=%p tid=%lu turned=%d delta=(%.3f %.3f %.3f %.3f)", self, GetCurrentThreadId(), int(turned),
+            d[0], d[1], d[2], d[3]);
     }
     g_original_update(self);
 }
