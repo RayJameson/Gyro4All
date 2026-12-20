@@ -95,18 +95,21 @@ void gyro_delta(float yaw, float pitch, float q[4]) {
 }
 
 void __fastcall hooked_look(void* outer, float* q) {
-    const uintptr_t o = reinterpret_cast<uintptr_t>(outer);
-    if (o != g_outer.load(std::memory_order_relaxed)) {
-        for (std::atomic<uintptr_t>& slot : g_seen_outer) {
-            uintptr_t cur = slot.load(std::memory_order_relaxed);
-            if (cur == o) break;
-            if (cur == 0 && slot.compare_exchange_strong(cur, o)) {
-                log("tpp: look called for outer %p", outer);
-                break;
-            }
+    const float yaw = g_pending_yaw.exchange(0, std::memory_order_relaxed);
+    const float pitch = g_pending_pitch.exchange(0, std::memory_order_relaxed);
+    if ((yaw != 0 || pitch != 0)) {
+        float delta[4], out[4], in[4];
+        for (int i = 0; i < 4; ++i) in[i] = q[i];
+        gyro_delta(yaw, pitch, delta);
+        quat_mul(delta, in, out);
+        for (int i = 0; i < 4; ++i) q[i] = out[i];
+        const ULONGLONG now = GetTickCount64();
+        ULONGLONG next = g_next_look_log.load(std::memory_order_relaxed);
+        if (now >= next && g_next_look_log.compare_exchange_strong(next, now + 1000)) {
+            log("tpp: look injected yaw=%.2f pitch=%.2f q=(%.3f %.3f %.3f %.3f) -> (%.3f %.3f %.3f %.3f)", yaw, pitch,
+                in[0], in[1], in[2], in[3], out[0], out[1], out[2], out[3]);
         }
     }
-    const float yaw = g_pending_yaw.exchange(0, std::memory_order_relaxed);
     const float pitch = g_pending_pitch.exchange(0, std::memory_order_relaxed);
     if ((yaw != 0 || pitch != 0) && reinterpret_cast<uintptr_t>(outer) == g_outer.load(std::memory_order_relaxed)) {
         float delta[4], out[4], in[4];
