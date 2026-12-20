@@ -73,6 +73,7 @@ std::atomic<uintptr_t> g_controller{0};
 std::atomic<ULONGLONG> g_next_update_log{0};
 std::atomic<ULONGLONG> g_next_b0_request{0};
 std::atomic<uintptr_t> g_listener{0};  // the input manager listener object (hooked_dispatch)
+std::atomic<ULONGLONG> g_next_apply_log{0};
 
 void __fastcall hooked_update(void* self) {
     const uintptr_t ctrl = reinterpret_cast<uintptr_t>(self);
@@ -297,6 +298,15 @@ public:
             g_image_base + kMouseLookRva);
         const uintptr_t position = mem::rdp(listener + 0x20);
         look(listener, position, pack_xy(float(yaw * kCountsPerDegree), float(-pitch * kCountsPerDegree)));
+        const ULONGLONG now = GetTickCount64();
+        ULONGLONG next = g_next_apply_log.load(std::memory_order_relaxed);
+        if (now >= next && g_next_apply_log.compare_exchange_strong(next, now + 500)) {
+            int mx = 0, my = 0;
+            mem::rd(listener + 0x28, mx);
+            mem::rd(listener + 0x2c, my);
+            log("tpp: mouse look in=(%.2f %.2f) element +0x28=%d +0x2c=%d", yaw * kCountsPerDegree,
+                -pitch * kCountsPerDegree, mx, my);
+        }
         return true;
     }
 
