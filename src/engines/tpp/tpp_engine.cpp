@@ -150,6 +150,17 @@ void __fastcall hooked_update(void* self) {
         g_next_b0_request.compare_exchange_strong(req, now + 25000))
         writewatch::request("input+40", 30, "tpp: who reads the mouse cursor input");
     ULONGLONG next = g_next_update_log.load(std::memory_order_relaxed);
+    if (now >= next && g_next_update_log.compare_exchange_strong(next, now + 2000)) {
+        float acc = 0, yaw_rate = 0, idx = 0, flag = 0, aim = 0, ang = 0;
+        mem::rd(ctrl + 0x348, acc);       // outer+0x328: the stick look accumulator
+        mem::rd(ctrl + 0x2EC, yaw_rate);  // outer+0x2cc: this call's turn
+        mem::rd(ctrl + 0x3A0, idx);      // outer+0x380: stick curve index
+        mem::rd(ctrl + 0x344, flag);     // outer+0x324
+        mem::rd(ctrl + 0x2C4, aim);      // outer+0x2a4
+        mem::rd(ctrl + 0x2C0, ang);      // outer+0x2a0: the atan2f angle
+        log("tpp: fields acc=%.4f rate=%.5f idx=%.1f flag=%.3f aim=%.3f ang=%.3f b0=%.3f c0=%.3f",
+            acc, yaw_rate, idx, flag, aim, ang, b0[3], c0[3]);
+    }
     if ((db > 1e-6f || dc > 1e-6f || dd > 1e-6f) && now >= next &&
         g_next_update_log.compare_exchange_strong(next, now + 500)) {
         log("tpp: changed self=%p db0=%.5f dc0=%.5f d1b0=%.5f | 1b0 in=(%.3f %.3f %.3f %.3f) out=(%.3f %.3f %.3f %.3f) b0 in=(%.3f %.3f %.3f %.3f) out=(%.3f %.3f %.3f %.3f)",
