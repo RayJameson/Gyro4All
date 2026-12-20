@@ -54,18 +54,62 @@ constexpr uintptr_t kFovOff = 0x0C;  // focal length (float; FOV of a 24 x 36 mm
 // look-input delta quaternion at +0x1B0 (which the game composes into the orientation states at +0xB0/+0xC0).
 constexpr const char* kUpdatePattern = "4C 8B DC 49 89 5B 18 55 56 57 41 54 41 57 49 8D AB F8 FA FF FF 48 81 EC";
 constexpr uintptr_t kDeltaOff = 0x1B0;
-// The input element's mouse-move method (vtable[0x18] of the listener the input manager dispatches mouse events to):
-// FUN_1409c5e10(listener, cursor_position_ptr, packed {float dx, float dy}). It atomically adds the scaled delta to
-// listener+0x28/+0x2c, which the game reads as mouse look each frame. Calling it with the gyro's delta is the game's
-// own mouse path: no stick curve, no synthetic mouse events.
-constexpr uintptr_t kMouseLookRva = 0x9C5E10;
-constexpr double kCountsPerDegree = 10.0;  // mouse counts (pixels) per degree of gyro turn
+// The camera's look quaternion for the frame: FUN_14101c3f0(outer, quat) composes it into the orientation states
+// (outer+0x90 = camera+0xB0, from outer+0xC0). It is the input delta itself, so adding the gyro here survives the
+// per-frame recomputation that overwrote direct writes to +0xB0/+0xC0.
+constexpr const char* kLookPattern =
+    "48 83 EC 58 0F 29 74 24 40 0F 29 7C 24 30 44 0F 29 44 24 20 48 8B 05 25 CF B2 01 48 33 C4 48 89 44 24 10 "
+    "0F 28 A9 C0 00 00 00 0F 28 32";
+using LookFn = void(__fastcall*)(void* outer, float* q);
+LookFn g_original_look = nullptr;
+std::atomic<uintptr_t> g_outer{0};
+std::atomic<float> g_pending_yaw{0};
+std::atomic<float> g_pending_pitch{0};
+std::atomic<ULONGLONG> g_next_look_log{0};
 
-[[nodiscard]] uint64_t pack_xy(float x, float y) {
-    uint32_t bx = 0, by = 0;
-    std::memcpy(&bx, &x, 4);
-    std::memcpy(&by, &y, 4);
-    return (uint64_t(by) << 32) | bx;
+// A unit rotation quaternion (x,y,z,w) around the axis (ax,ay,az) by `angle` radians.
+void quat_axis(float ax, float ay, float az, float angle, float q[4]) {
+    const float h = angle * 0.5f;
+    const float s = std::sin(h);
+    q[0] = ax * s;
+    q[1] = ay * s;
+    q[2] = az * s;
+    q[3] = std::cos(h);
+}
+
+// Hamilton product a * b.
+void quat_mul(const float a[4], const float b[4], float out[4]) {
+    out[0] = a[3] * b[0] + a[0] * b[3] + a[1] * b[2] - a[2] * b[1];
+    out[1] = a[3] * b[1] - a[0] * b[2] + a[1] * b[3] + a[2] * b[0];
+    out[2] = a[3] * b[2] + a[0] * b[1] - a[1] * b[0] + a[2] * b[3];
+    out[3] = a[3] * b[3] - a[0] * b[0] - a[1] * b[1] - a[2] * b[2];
+}
+
+// Yaw (right, radians) around the world up axis, then pitch (up, radians) around the local right axis.
+void gyro_delta(float yaw, float pitch, float q[4]) {
+    float qy[4], qp[4];
+    quat_axis(0, 1, 0, -yaw, qy);
+    quat_axis(1, 0, 0, pitch, qp);
+    quat_mul(qp, qy, q);
+}
+
+void __fastcall hooked_look(void* outer, float* q) {
+    const float yaw = g_pending_yaw.exchange(0, std::memory_order_relaxed);
+    const float pitch = g_pending_pitch.exchange(0, std::memory_order_relaxed);
+    if ((yaw != 0 || pitch != 0) && reinterpret_cast<uintptr_t>(outer) == g_outer.load(std::memory_order_relaxed)) {
+        float delta[4], out[4], in[4];
+        for (int i = 0; i < 4; ++i) in[i] = q[i];
+        gyro_delta(yaw, pitch, delta);
+        quat_mul(delta, in, out);  // left-multiply: the turn in the same space as the game's own look delta
+        for (int i = 0; i < 4; ++i) q[i] = out[i];
+        const ULONGLONG now = GetTickCount64();
+        ULONGLONG next = g_next_look_log.load(std::memory_order_relaxed);
+        if (now >= next && g_next_look_log.compare_exchange_strong(next, now + 1000)) {
+            log("tpp: look injected yaw=%.2f pitch=%.2f q=(%.3f %.3f %.3f %.3f) -> (%.3f %.3f %.3f %.3f)", yaw, pitch,
+                in[0], in[1], in[2], in[3], out[0], out[1], out[2], out[3]);
+        }
+    }
+    g_original_look(outer, q);
 }
 using UpdateFn = void(__fastcall*)(void* self);
 UpdateFn g_original_update = nullptr;
@@ -73,11 +117,11 @@ std::atomic<uintptr_t> g_controller{0};
 std::atomic<ULONGLONG> g_next_update_log{0};
 std::atomic<ULONGLONG> g_next_b0_request{0};
 std::atomic<uintptr_t> g_listener{0};  // the input manager listener object (hooked_dispatch)
-std::atomic<ULONGLONG> g_next_apply_log{0};
 
 void __fastcall hooked_update(void* self) {
     const uintptr_t ctrl = reinterpret_cast<uintptr_t>(self);
     if (g_controller.exchange(ctrl) != ctrl) {
+        g_outer.store(ctrl + 0x20, std::memory_order_relaxed);
         log("tpp: camera update controller %p on thread %lu", self, GetCurrentThreadId());
     }
     const ULONGLONG now = GetTickCount64();
@@ -262,6 +306,19 @@ public:
         find_and_hook_copy();  // in DllMain: the copy hook only reads the camera's FOV
         find_and_hook_update();
         find_and_hook_dispatch();
+        {
+            std::vector<uint8_t> bytes, mask;
+            mem::parse_pattern(kLookPattern, bytes, mask);
+            const auto sections = mem::code_sections(reinterpret_cast<uintptr_t>(GetModuleHandleW(nullptr)));
+            const auto hits = mem::find_pattern(sections, bytes.data(), mask.data(), bytes.size());
+            if (hits.size() == 1 && hooks::hook_function(reinterpret_cast<void*>(hits[0]),
+                                                        reinterpret_cast<void*>(&hooked_look),
+                                                        reinterpret_cast<void**>(&g_original_look)))
+                log("tpp: look quaternion hooked at %s", mem::module_offset(hits[0]).c_str());
+            else
+                log("tpp: look quaternion %s: no gyro injection",
+                    hits.empty() ? "not found" : hits.size() > 1 ? "not unique" : "hook failed");
+        }
         writewatch::provide("cam", [] { return g_controller.load(); });
         writewatch::provide("input", [] { return g_listener.load(); });
     }
@@ -285,34 +342,22 @@ public:
         f.in_game = true;
         f.view_id = 1;
         f.no_camera = false;
-        f.target = "mouse look (the game's input element)";
+        f.target = "look quaternion";
         f.zoom_fov = zoom_fov(g_camera.load(std::memory_order_relaxed));
         return f;
     }
 
-    // The gyro's turn goes in as mouse movement through the game's own input element.
+    // The gyro's turn is added to the camera's look quaternion in hooked_look (radians).
     bool apply(double pitch, double yaw) override {
-        const uintptr_t listener = g_listener.load(std::memory_order_relaxed);
-        if (!listener || !g_image_base) return false;
-        const auto look = reinterpret_cast<void(__fastcall*)(uintptr_t, uintptr_t, uint64_t)>(
-            g_image_base + kMouseLookRva);
-        const uintptr_t position = mem::rdp(listener + 0x20);
-        look(listener, position, pack_xy(float(yaw * kCountsPerDegree), float(-pitch * kCountsPerDegree)));
-        const ULONGLONG now = GetTickCount64();
-        ULONGLONG next = g_next_apply_log.load(std::memory_order_relaxed);
-        if (now >= next && g_next_apply_log.compare_exchange_strong(next, now + 500)) {
-            int mx = 0, my = 0;
-            mem::rd(listener + 0x28, mx);
-            mem::rd(listener + 0x2c, my);
-            log("tpp: mouse look in=(%.2f %.2f) element +0x28=%d +0x2c=%d", yaw * kCountsPerDegree,
-                -pitch * kCountsPerDegree, mx, my);
-        }
+        constexpr double kDegToRad = 3.14159265358979 / 180.0;
+        g_pending_yaw.fetch_add(float(yaw * kDegToRad), std::memory_order_relaxed);
+        g_pending_pitch.fetch_add(float(pitch * kDegToRad), std::memory_order_relaxed);
         return true;
     }
 
     std::string status_scene() const override {
-        return std::format("view=default camera={} input={} (gyro as mouse look)", mem::module_offset(g_camera.load()).c_str(),
-                           mem::module_offset(g_listener.load()).c_str());
+        return std::format("view=default camera={} input={} (gyro into the look quaternion)",
+                           mem::module_offset(g_camera.load()).c_str(), mem::module_offset(g_listener.load()).c_str());
     }
 
     void status_details() override {
