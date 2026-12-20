@@ -54,6 +54,19 @@ constexpr uintptr_t kFovOff = 0x0C;  // focal length (float; FOV of a 24 x 36 mm
 // look-input delta quaternion at +0x1B0 (which the game composes into the orientation states at +0xB0/+0xC0).
 constexpr const char* kUpdatePattern = "4C 8B DC 49 89 5B 18 55 56 57 41 54 41 57 49 8D AB F8 FA FF FF 48 81 EC";
 constexpr uintptr_t kDeltaOff = 0x1B0;
+// The input element's mouse-move method (vtable[0x18] of the listener the input manager dispatches mouse events to):
+// FUN_1409c5e10(listener, cursor_position_ptr, packed {float dx, float dy}). It atomically adds the scaled delta to
+// listener+0x28/+0x2c, which the game reads as mouse look each frame. Calling it with the gyro's delta is the game's
+// own mouse path: no stick curve, no synthetic mouse events.
+constexpr uintptr_t kMouseLookRva = 0x9C5E10;
+constexpr double kCountsPerDegree = 10.0;  // mouse counts (pixels) per degree of gyro turn
+
+[[nodiscard]] uint64_t pack_xy(float x, float y) {
+    uint32_t bx = 0, by = 0;
+    std::memcpy(&bx, &x, 4);
+    std::memcpy(&by, &y, 4);
+    return (uint64_t(by) << 32) | bx;
+}
 using UpdateFn = void(__fastcall*)(void* self);
 UpdateFn g_original_update = nullptr;
 std::atomic<uintptr_t> g_controller{0};
@@ -270,16 +283,26 @@ public:
         EngineFrame f;
         f.in_game = true;
         f.view_id = 1;
-        f.no_camera = true;  // gyro as right-stick input: the game's own camera moves it
-        f.target = "right stick (no camera writes)";
+        f.no_camera = false;
+        f.target = "mouse look (the game's input element)";
         f.zoom_fov = zoom_fov(g_camera.load(std::memory_order_relaxed));
         return f;
     }
 
-    bool apply(double, double) override { return false; }  // no direct writes; the stick fallback sends the turn
+    // The gyro's turn goes in as mouse movement through the game's own input element.
+    bool apply(double pitch, double yaw) override {
+        const uintptr_t listener = g_listener.load(std::memory_order_relaxed);
+        if (!listener || !g_image_base) return false;
+        const auto look = reinterpret_cast<void(__fastcall*)(uintptr_t, uintptr_t, uint64_t)>(
+            g_image_base + kMouseLookRva);
+        const uintptr_t position = mem::rdp(listener + 0x20);
+        look(listener, position, pack_xy(float(yaw * kCountsPerDegree), float(-pitch * kCountsPerDegree)));
+        return true;
+    }
 
     std::string status_scene() const override {
-        return std::format("view=default camera={} (gyro as right stick)", mem::module_offset(g_camera.load()).c_str());
+        return std::format("view=default camera={} input={} (gyro as mouse look)", mem::module_offset(g_camera.load()).c_str(),
+                           mem::module_offset(g_listener.load()).c_str());
     }
 
     void status_details() override {
