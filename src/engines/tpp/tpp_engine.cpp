@@ -56,7 +56,6 @@ constexpr const char* kUpdatePattern = "4C 8B DC 49 89 5B 18 55 56 57 41 54 41 5
 constexpr uintptr_t kDeltaOff = 0x1B0;
 using UpdateFn = void(__fastcall*)(void* self);
 UpdateFn g_original_update = nullptr;
-uintptr_t g_update_addr = 0;
 std::atomic<uintptr_t> g_controller{0};
 std::atomic<ULONGLONG> g_next_update_log{0};
 std::atomic<ULONGLONG> g_next_b0_request{0};
@@ -130,26 +129,6 @@ DWORD WINAPI frame_thread(void*) {
     }
 }
 
-// UpdateCamera's own store of +0xB0 (movaps [rcx+0xB0], xmm0 at +0x16C) writes the same value back while +0x1B0
-// is identity; NOP it so a hardware write watch on +0xB0 only sees the real input code.
-bool patch_b0_store() {
-    constexpr size_t kStoreOff = 0x16C;  // 0x111603C - 0x1115ED0
-    constexpr uint8_t kExpected[] = {0x0F, 0x29, 0x81, 0xB0, 0x00, 0x00, 0x00};
-    auto* at = reinterpret_cast<uint8_t*>(g_update_addr + kStoreOff);
-    if (std::memcmp(at, kExpected, sizeof kExpected) != 0) {
-        log("tpp: +0xB0 store not patched (unexpected bytes at %s)", mem::module_offset(g_update_addr + kStoreOff).c_str());
-        return false;
-    }
-    DWORD old = 0;
-    if (!VirtualProtect(at, sizeof kExpected, PAGE_EXECUTE_READWRITE, &old)) return false;
-    std::memset(at, 0x90, sizeof kExpected);
-    VirtualProtect(at, sizeof kExpected, old, &old);
-    FlushInstructionCache(GetCurrentProcess(), at, sizeof kExpected);
-    log("tpp: +0xB0 store NOPed at %s (a write watch now sees only the input writer)",
-        mem::module_offset(g_update_addr + kStoreOff).c_str());
-    return true;
-}
-
 bool find_and_hook_update() {
     std::vector<uint8_t> bytes, mask;
     mem::parse_pattern(kUpdatePattern, bytes, mask);
@@ -164,7 +143,6 @@ bool find_and_hook_update() {
         log("tpp: camera update hook failed at %s", mem::module_offset(hits[0]).c_str());
         return false;
     }
-    g_update_addr = hits[0];
     log("tpp: camera update hooked at %s (diagnostic)", mem::module_offset(hits[0]).c_str());
     return true;
 }
