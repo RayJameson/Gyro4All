@@ -28,6 +28,7 @@
 #include "hooks.hpp"
 #include "log.hpp"
 #include "mem.hpp"
+#include "writewatch.hpp"
 
 #include <windows.h>
 
@@ -46,6 +47,31 @@ namespace {
 
 constexpr const char* kCopyPattern = "0F 28 02 0F 29 81 F0 00 00 00 0F 28 4A 10 0F 29 89 00 01 00 00 C3";
 constexpr uintptr_t kFovOff = 0x0C;  // focal length (float; FOV of a 24 x 36 mm lens, horizontal)
+
+// Player2CameraController::UpdateCamera (+0x1115ED0), hooked read-only for diagnostics: its this pointer and the
+// look-input delta quaternion at +0x1B0 (which the game composes into the orientation states at +0xB0/+0xC0).
+constexpr const char* kUpdatePattern = "4C 8B DC 49 89 5B 18 55 56 57 41 54 41 57 49 8D AB F8 FA FF FF 48 81 EC";
+constexpr uintptr_t kDeltaOff = 0x1B0;
+using UpdateFn = void(__fastcall*)(void* self);
+UpdateFn g_original_update = nullptr;
+std::atomic<uintptr_t> g_controller{0};
+std::atomic<ULONGLONG> g_next_update_log{0};
+
+void __fastcall hooked_update(void* self) {
+    const uintptr_t ctrl = reinterpret_cast<uintptr_t>(self);
+    if (g_controller.exchange(ctrl) != ctrl) {
+        log("tpp: camera update controller %p on thread %lu", self, GetCurrentThreadId());
+        writewatch::request("cam+1b0", 8, "tpp: who writes the look delta");
+    }
+    const ULONGLONG now = GetTickCount64();
+    ULONGLONG next = g_next_update_log.load(std::memory_order_relaxed);
+    if (ctrl && now >= next && g_next_update_log.compare_exchange_strong(next, now + 2000)) {
+        float d[4] = {};
+        mem::rd(ctrl + kDeltaOff, d);
+        log("tpp: update self=%p tid=%lu delta=(%.3f %.3f %.3f %.3f)", self, GetCurrentThreadId(), d[0], d[1], d[2], d[3]);
+    }
+    g_original_update(self);
+}
 
 // FOV model: horizontal_fov = 2 * atan(18 / focal_length) (18 = 36 mm frame / 2).
 constexpr double kFrameHalf = 18.0;
@@ -75,6 +101,24 @@ DWORD WINAPI frame_thread(void*) {
         else Sleep(2);
         g_frame();
     }
+}
+
+bool find_and_hook_update() {
+    std::vector<uint8_t> bytes, mask;
+    mem::parse_pattern(kUpdatePattern, bytes, mask);
+    const auto sections = mem::code_sections(reinterpret_cast<uintptr_t>(GetModuleHandleW(nullptr)));
+    const auto hits = mem::find_pattern(sections, bytes.data(), mask.data(), bytes.size());
+    if (hits.size() != 1) {
+        log("tpp: camera update %s: no diagnostics", hits.empty() ? "not found" : "not unique");
+        return false;
+    }
+    if (!hooks::hook_function(reinterpret_cast<void*>(hits[0]), reinterpret_cast<void*>(&hooked_update),
+                              reinterpret_cast<void**>(&g_original_update))) {
+        log("tpp: camera update hook failed at %s", mem::module_offset(hits[0]).c_str());
+        return false;
+    }
+    log("tpp: camera update hooked at %s (diagnostic)", mem::module_offset(hits[0]).c_str());
+    return true;
 }
 
 bool find_and_hook_copy() {
@@ -109,6 +153,8 @@ public:
     void configure() override {
         zoom_reference_ = fov::reference_setting();
         find_and_hook_copy();  // in DllMain: the copy hook only reads the camera's FOV
+        find_and_hook_update();
+        writewatch::provide("cam", [] { return g_controller.load(); });
     }
     void settings_changed() override { zoom_reference_ = fov::reference_setting(); }
 
