@@ -66,6 +66,7 @@ std::atomic<uintptr_t> g_outer{0};
 std::atomic<float> g_pending_yaw{0};
 std::atomic<float> g_pending_pitch{0};
 std::atomic<ULONGLONG> g_next_look_log{0};
+std::atomic<uintptr_t> g_seen_outer[8];  // diagnostic: every distinct outer the look function is called for
 
 // A unit rotation quaternion (x,y,z,w) around the axis (ax,ay,az) by `angle` radians.
 void quat_axis(float ax, float ay, float az, float angle, float q[4]) {
@@ -94,6 +95,17 @@ void gyro_delta(float yaw, float pitch, float q[4]) {
 }
 
 void __fastcall hooked_look(void* outer, float* q) {
+    const uintptr_t o = reinterpret_cast<uintptr_t>(outer);
+    if (o != g_outer.load(std::memory_order_relaxed)) {
+        for (std::atomic<uintptr_t>& slot : g_seen_outer) {
+            uintptr_t cur = slot.load(std::memory_order_relaxed);
+            if (cur == o) break;
+            if (cur == 0 && slot.compare_exchange_strong(cur, o)) {
+                log("tpp: look called for outer %p (camera controller %p)", outer, reinterpret_cast<void*>(g_controller.load()));
+                break;
+            }
+        }
+    }
     const float yaw = g_pending_yaw.exchange(0, std::memory_order_relaxed);
     const float pitch = g_pending_pitch.exchange(0, std::memory_order_relaxed);
     if ((yaw != 0 || pitch != 0) && reinterpret_cast<uintptr_t>(outer) == g_outer.load(std::memory_order_relaxed)) {
