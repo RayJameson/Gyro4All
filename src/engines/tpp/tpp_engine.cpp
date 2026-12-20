@@ -3,18 +3,22 @@
 // Additional permissions under GNU GPL version 3 section 7: see COPYING.md
 
 // Metal Gear Solid V: The Phantom Pain (Fox Engine), mgsvtpp.exe, x64 (games/MGSV/MODDING_PLAN.md, 2026-12-20).
-// The Fox Engine keeps the camera orientation as a quaternion, not yaw/pitch floats, so there is no single angle to
-// add to (as MGS4's module does). The gyro is applied as a quaternion rotation to the gameplay camera's orientation,
-// inside tpp::gamecore::camera::Player2CameraController::UpdateCamera (verified at mgsvtpp.exe+0x1115ed0 on EN
-// 1.0.15.4): its orientation quaternion at this+0xb0 is read first, updated by the stick's delta (+0x1b0), and written
-// back. Rotating +0xb0 before the game's update bakes the gyro into the camera's own state, so the whole pipeline
-// (smoothing, clamps, the derived +0xc0/+0xf30 orientations) applies to it.
+// The Fox Engine keeps the camera orientation as a quaternion, not yaw/pitch floats. The gyro is applied as a
+// quaternion rotation to the render camera's orientation, on top of what the game wrote, at the function that copies
+// the camera transform into the render camera struct each frame (verified at mgsvtpp.exe+0x44E960 on EN 1.0.15.4):
+//   movaps xmm0,[rdx]         ; source quaternion (x,y,z,w)
+//   movaps [rcx+0xF0],xmm0    ; camera_struct + 0xF0 = view quaternion
+//   movaps xmm1,[rdx+0x10]    ; source position (x,y,z)
+//   movaps [rcx+0x100],xmm1   ; camera_struct + 0x100 = position
+//   ret
+// This copy is a virtual Camera method called for every camera (the menu/ACC camera on the game's main thread, the
+// in-game camera on the render thread), so the same hook turns both. The same struct holds the FOV at +0x0C: the
+// focal length of a 24 x 36 mm lens (higher = more zoomed).
 //
-// MGSV pumps messages with GetMessageW (not PeekMessageW), so the core's frame hook never fires: this module drives
-// the gyro frame itself (Engine::frame_source) from the UpdateCamera hook, on its thread.
-//
-// The FOV (focal length of a 24 x 36 mm lens, higher = more zoomed) is read from the render camera struct that a
-// second, per-frame copy function fills (mgsvtpp.exe+0x44E960, quat +0xF0 / pos +0x100 / FOV +0x0C).
+// MGSV pumps messages with GetMessageW (not PeekMessageW), so the core's PeekMessageW frame hook never fires: this
+// module drives the gyro frame itself (Engine::frame_source), from the per-frame copy hook. The copy runs on more
+// than one thread, so the frame is run on whichever thread copies the active camera (serialized by a mutex and the
+// core's own 0.5 ms throttle).
 // Offline single-player only: never use in MGO / FOB (online).
 #include "tpp.hpp"
 
@@ -31,6 +35,7 @@
 #include <cstdint>
 #include <cwchar>
 #include <format>
+#include <mutex>
 #include <numbers>
 #include <optional>
 #include <string>
@@ -40,32 +45,23 @@ namespace gyro4all::tpp {
 
 namespace {
 
-// Player2CameraController::UpdateCamera (mgsvtpp.exe+0x1115ed0): reads this+0xb0 (orientation) and this+0x1b0 (delta),
-// quaternion-multiplies, writes this+0xb0 back, then derives this+0xc0 and this+0xf30.
-constexpr const char* kUpdatePattern = "4C 8B DC 49 89 5B 18 55 56 57 41 54 41 57 49 8D AB F8 FA FF FF 48 81 EC";
-constexpr uintptr_t kQuatOff = 0xb0;  // orientation quaternion on the controller (float x,y,z,w)
-
-// The render camera copy (mgsvtpp.exe+0x44E960): movaps [rcx+0xF0]<-quat, [rcx+0x100]<-pos; the same struct holds the
-// FOV (focal length) at +0x0C.
 constexpr const char* kCopyPattern = "0F 28 02 0F 29 81 F0 00 00 00 0F 28 4A 10 0F 29 89 00 01 00 00 C3";
-constexpr uintptr_t kFovOff = 0x0C;  // focal length (float)
+constexpr uintptr_t kQuatOff = 0xF0;  // view quaternion (float x,y,z,w)
+constexpr uintptr_t kFovOff = 0x0C;   // focal length (float; FOV of a 24 x 36 mm lens, horizontal)
 
 // FOV model: horizontal_fov = 2 * atan(18 / focal_length) (18 = 36 mm frame / 2).
 constexpr double kFrameHalf = 18.0;
 constexpr double kDefaultFocal = 21.0;  // unzoomed third-person focal length
 
-std::atomic<uintptr_t> g_camera{0};  // the render camera struct (FOV), captured by the copy hook
+std::atomic<uintptr_t> g_camera{0};  // the render camera struct, captured by the hook
 std::atomic<double> g_yaw{0};        // radians, the gyro's turn since the hook last applied it
 std::atomic<double> g_pitch{0};
 
-Engine::FrameFn g_frame = nullptr;               // set by frame_source(): the core's run_frame
-std::atomic<DWORD> g_frame_thread{0};            // the thread the gyro frame runs on
-std::atomic<bool> g_other_thread_logged{false};
+Engine::FrameFn g_frame = nullptr;
+std::mutex g_frame_mutex;  // serializes g_frame() across the copy's threads
 
 using CopyFn = void(__fastcall*)(void* camera, void* transform);
-using UpdateFn = void(__fastcall*)(void* self);
-CopyFn g_original_copy = nullptr;
-UpdateFn g_original_update = nullptr;
+CopyFn g_original = nullptr;
 
 // A unit rotation quaternion (x,y,z,w) around the axis (ax,ay,az) by `angle` radians.
 void quat_axis(float ax, float ay, float az, float angle, float q[4]) {
@@ -99,54 +95,42 @@ void rotate_camera(float q[4], float yaw, float pitch) {
     for (int i = 0; i < 4; ++i) q[i] = out[i];
 }
 
-// The render camera copy (runs for the menu camera, and for the final render): capture the struct for its FOV.
+// __fastcall: rcx = camera struct, rdx = source transform. Runs once per frame per camera. Drives the gyro frame,
+// lets the game write the quaternion, then rotates it by the gyro.
 void __fastcall hooked_copy(void* camera, void* transform) {
-    g_original_copy(camera, transform);
-    g_camera.store(reinterpret_cast<uintptr_t>(camera), std::memory_order_relaxed);
-}
-
-// The gameplay camera update, once per frame: drive the gyro frame, then rotate the orientation by the gyro before
-// the game applies its own stick delta on top.
-void __fastcall hooked_update(void* self) {
-    const DWORD thread = GetCurrentThreadId();
-    DWORD expected = 0;
-    if (g_frame_thread.compare_exchange_strong(expected, thread)) {
-        log("tpp: first gyro frame on thread %lu", thread);
-        expected = thread;
+    {
+        std::lock_guard lock(g_frame_mutex);
+        if (g_frame) g_frame();  // read_frame -> GyroLib -> apply (accumulates g_yaw/g_pitch)
     }
-    if (expected == thread && g_frame) {
-        g_frame();  // read_frame -> GyroLib -> apply (accumulates g_yaw/g_pitch)
-    } else if (!g_other_thread_logged.exchange(true)) {
-        log("tpp: camera update also runs on thread %lu (gyro thread %lu); no gyro frame there", thread, expected);
-    }
-
-    const uintptr_t ctrl = reinterpret_cast<uintptr_t>(self);
+    g_original(camera, transform);
+    const uintptr_t cam = reinterpret_cast<uintptr_t>(camera);
+    g_camera.store(cam, std::memory_order_relaxed);
     const double yaw = g_yaw.exchange(0.0);
     const double pitch = g_pitch.exchange(0.0);
-    if ((yaw != 0.0 || pitch != 0.0) && ctrl) {
+    if ((yaw != 0.0 || pitch != 0.0) && cam) {
         float q[4];
-        if (mem::rd(ctrl + kQuatOff, q)) {
+        if (mem::rd(cam + kQuatOff, q)) {
             rotate_camera(q, static_cast<float>(yaw), static_cast<float>(pitch));
-            mem::guarded_store(ctrl + kQuatOff, q, sizeof q);
+            mem::guarded_store(cam + kQuatOff, q, sizeof q);
         }
     }
-    g_original_update(self);
 }
 
-bool hook_by_pattern(const char* pattern, void* replacement, void** original, const char* label) {
+bool find_and_hook() {
     std::vector<uint8_t> bytes, mask;
-    mem::parse_pattern(pattern, bytes, mask);
+    mem::parse_pattern(kCopyPattern, bytes, mask);
     const auto sections = mem::code_sections(reinterpret_cast<uintptr_t>(GetModuleHandleW(nullptr)));
     const auto hits = mem::find_pattern(sections, bytes.data(), mask.data(), bytes.size());
     if (hits.size() != 1) {
-        log("tpp: %s %s (another build?): no gyro", label, hits.empty() ? "not found" : "not unique");
+        log("tpp: camera copy %s (another build?): no gyro", hits.empty() ? "not found" : "not unique");
         return false;
     }
-    if (!hooks::hook_function(reinterpret_cast<void*>(hits[0]), replacement, original)) {
-        log("tpp: %s hook failed at %s", label, mem::module_offset(hits[0]).c_str());
+    void** original = reinterpret_cast<void**>(&g_original);
+    if (!hooks::hook_function(reinterpret_cast<void*>(hits[0]), reinterpret_cast<void*>(&hooked_copy), original)) {
+        log("tpp: camera copy hook failed at %s", mem::module_offset(hits[0]).c_str());
         return false;
     }
-    log("tpp: %s hooked at %s", label, mem::module_offset(hits[0]).c_str());
+    log("tpp: camera copy hooked at %s", mem::module_offset(hits[0]).c_str());
     return true;
 }
 
@@ -161,19 +145,14 @@ public:
 
     void configure() override {
         zoom_reference_ = fov::reference_setting();
-        // In DllMain: the hooks drive the gyro frame, so they can't wait for the first frame.
-        hooked_ = hook_by_pattern(kUpdatePattern, reinterpret_cast<void*>(&hooked_update),
-                                  reinterpret_cast<void**>(&g_original_update), "camera update");
-        const bool fov_hooked = hook_by_pattern(kCopyPattern, reinterpret_cast<void*>(&hooked_copy),
-                                                reinterpret_cast<void**>(&g_original_copy), "camera copy");
-        if (!fov_hooked) log("tpp: no FOV source (camera copy not hooked): zoom compensation off");
+        hooked_ = find_and_hook();  // in DllMain: the hook drives the gyro frame, so it can't wait for the first frame
     }
     void settings_changed() override { zoom_reference_ = fov::reference_setting(); }
 
     std::vector<ViewInfo> views() const override { return {{1, "Default", 0, true}}; }
 
     // MGSV uses GetMessageW, so the core's PeekMessageW hook never fires: this module drives the frame from the
-    // camera update hook.
+    // camera copy hook.
     bool frame_source(FrameFn frame) override {
         g_frame = frame;
         return true;
@@ -204,7 +183,7 @@ public:
 
     std::string status_scene() const override {
         if (!hooked_) return "view=default (Tpp: no camera hook, gyro as right stick)";
-        return "view=default (Tpp camera)";
+        return std::format("view=default camera={}", mem::module_offset(g_camera.load()).c_str());
     }
 
     void status_details() override {
