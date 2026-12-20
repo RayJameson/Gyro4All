@@ -32,6 +32,7 @@
 
 #include <windows.h>
 
+#include <algorithm>
 #include <atomic>
 #include <cmath>
 #include <cstdint>
@@ -56,7 +57,6 @@ using UpdateFn = void(__fastcall*)(void* self);
 UpdateFn g_original_update = nullptr;
 std::atomic<uintptr_t> g_controller{0};
 std::atomic<ULONGLONG> g_next_update_log{0};
-std::atomic<ULONGLONG> g_next_request{0};
 
 void __fastcall hooked_update(void* self) {
     const uintptr_t ctrl = reinterpret_cast<uintptr_t>(self);
@@ -64,27 +64,31 @@ void __fastcall hooked_update(void* self) {
         log("tpp: camera update controller %p on thread %lu", self, GetCurrentThreadId());
     }
     const ULONGLONG now = GetTickCount64();
-    float d[4] = {}, b[4] = {}, c[4] = {}, f[4] = {};
+    float d0[4] = {}, b0[4] = {}, c0[4] = {};
     if (ctrl) {
-        mem::rd(ctrl + kDeltaOff, d);
-        mem::rd(ctrl + 0xB0, b);
-        mem::rd(ctrl + 0xC0, c);
-        mem::rd(ctrl + 0xD0, f);
-    }
-    // No hardware breakpoints here: watching +0xB0 (written every UpdateCamera call) crashed the game. Just log
-    // when the look delta is not identity, so we can tell whether the game even uses it while the camera turns.
-    const bool turned = d[0] * d[0] + d[1] * d[1] + d[2] * d[2] > 1e-8f;
-    ULONGLONG req = g_next_request.load(std::memory_order_relaxed);
-    if (turned && now >= req && g_next_request.compare_exchange_strong(req, now + 250))
-        log("tpp: look delta self=%p 1b0=(%.4f %.4f %.4f %.4f) b0=(%.3f %.3f %.3f %.3f) c0=(%.3f %.3f %.3f %.3f)",
-            self, d[0], d[1], d[2], d[3], b[0], b[1], b[2], b[3], c[0], c[1], c[2], c[3]);
-    ULONGLONG next = g_next_update_log.load(std::memory_order_relaxed);
-    if (ctrl && now >= next && g_next_update_log.compare_exchange_strong(next, now + 2000)) {
-        log("tpp: update self=%p tid=%lu 1b0=(%.3f %.3f %.3f %.3f) b0=(%.3f %.3f %.3f %.3f) c0=(%.3f %.3f %.3f %.3f) d0=(%.3f %.3f %.3f %.3f)",
-            self, GetCurrentThreadId(), d[0], d[1], d[2], d[3], b[0], b[1], b[2], b[3], c[0], c[1], c[2], c[3], f[0],
-            f[1], f[2], f[3]);
+        mem::rd(ctrl + kDeltaOff, d0);
+        mem::rd(ctrl + 0xB0, b0);
+        mem::rd(ctrl + 0xC0, c0);
     }
     g_original_update(self);
+    if (!ctrl) return;
+    float d1[4] = {}, b1[4] = {}, c1[4] = {};
+    mem::rd(ctrl + kDeltaOff, d1);
+    mem::rd(ctrl + 0xB0, b1);
+    mem::rd(ctrl + 0xC0, c1);
+    const auto diff = [](const float* a, const float* b) {
+        float m = 0;
+        for (int i = 0; i < 4; ++i) m = std::max(m, std::fabs(a[i] - b[i]));
+        return m;
+    };
+    const float db = diff(b0, b1), dc = diff(c0, c1), dd = diff(d0, d1);
+    ULONGLONG next = g_next_update_log.load(std::memory_order_relaxed);
+    if ((db > 1e-6f || dc > 1e-6f || dd > 1e-6f) && now >= next &&
+        g_next_update_log.compare_exchange_strong(next, now + 500)) {
+        log("tpp: changed self=%p db0=%.5f dc0=%.5f d1b0=%.5f | 1b0 in=(%.3f %.3f %.3f %.3f) out=(%.3f %.3f %.3f %.3f) b0 in=(%.3f %.3f %.3f %.3f) out=(%.3f %.3f %.3f %.3f)",
+            self, db, dc, dd, d0[0], d0[1], d0[2], d0[3], d1[0], d1[1], d1[2], d1[3], b0[0], b0[1], b0[2], b0[3],
+            b1[0], b1[1], b1[2], b1[3]);
+    }
 }
 
 // FOV model: horizontal_fov = 2 * atan(18 / focal_length) (18 = 36 mm frame / 2).
