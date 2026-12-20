@@ -85,11 +85,12 @@ void __fastcall hooked_update(void* self) {
         return m;
     };
     const float db = diff(b0, b1), dc = diff(c0, c1), dd = diff(d0, d1);
-    // Keep a write watch on +0xB0 going: with UpdateCamera's own store NOPed (patch_b0_store), only the real
-    // input code writes it.
+    // Watch the input manager's normalized cursor position (listener+0x40): whatever reads it each frame is the
+    // consumer of the mouse input.
     ULONGLONG req = g_next_b0_request.load(std::memory_order_relaxed);
-    if (now >= req && g_next_b0_request.compare_exchange_strong(req, now + 25000))
-        writewatch::request("cam+b0", 30, "tpp: who writes the camera orientation from input");
+    if (g_listener.load(std::memory_order_relaxed) && now >= req &&
+        g_next_b0_request.compare_exchange_strong(req, now + 25000))
+        writewatch::request("input+40", 30, "tpp: who reads the mouse cursor input");
     ULONGLONG next = g_next_update_log.load(std::memory_order_relaxed);
     if ((db > 1e-6f || dc > 1e-6f || dd > 1e-6f) && now >= next &&
         g_next_update_log.compare_exchange_strong(next, now + 500)) {
@@ -165,7 +166,6 @@ bool find_and_hook_update() {
     }
     g_update_addr = hits[0];
     log("tpp: camera update hooked at %s (diagnostic)", mem::module_offset(hits[0]).c_str());
-    patch_b0_store();
     return true;
 }
 
@@ -179,6 +179,7 @@ constexpr uintptr_t kInputListRva = 0x2B5A5F0;  // DAT_142b5a5f0
 using DispatchFn = void(__fastcall*)(void* event);
 DispatchFn g_original_dispatch = nullptr;
 uintptr_t g_image_base = 0;
+std::atomic<uintptr_t> g_listener{0};
 std::atomic<ULONGLONG> g_next_listener_log{0};
 
 void __fastcall hooked_dispatch(void* event) {
@@ -194,6 +195,7 @@ void __fastcall hooked_dispatch(void* event) {
             const uintptr_t obj = mem::rdp(node + 0x14);
             const uintptr_t vt = obj ? mem::rdp(obj) : 0;
             const uintptr_t fn = vt ? mem::rdp(vt + 0x28) : 0;
+            g_listener.store(obj, std::memory_order_relaxed);
             log("tpp: input listener %p vtable %p handler %s (event %p)", reinterpret_cast<void*>(obj),
                 reinterpret_cast<void*>(vt), mem::module_offset(fn).c_str(), event);
             node = mem::rdp(node + 8);
@@ -256,6 +258,7 @@ public:
         find_and_hook_update();
         find_and_hook_dispatch();
         writewatch::provide("cam", [] { return g_controller.load(); });
+        writewatch::provide("input", [] { return g_listener.load(); });
     }
     void settings_changed() override { zoom_reference_ = fov::reference_setting(); }
 
