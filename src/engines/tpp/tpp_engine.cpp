@@ -139,6 +139,57 @@ bool find_and_hook_update() {
     return true;
 }
 
+// Input event dispatch (FUN_140031af0): walks the registered input listeners and calls vtable[0x28] on each with
+// the event struct. Hooking it names the listeners (one of them turns the camera from the mouse/stick).
+constexpr const char* kDispatchPattern = "40 53 48 83 EC 40 48 C7 44 24 20 FE FF FF FF 48 8B D9";
+constexpr uintptr_t kDispatchRva = 0x31AF0;
+constexpr uintptr_t kListRangeRva = 0x25110;   // FUN_140025110(list, out {head, begin})
+constexpr uintptr_t kInputListRva = 0x2B5A5F0;  // DAT_142b5a5f0
+using DispatchFn = void(__fastcall*)(void* event);
+DispatchFn g_original_dispatch = nullptr;
+uintptr_t g_image_base = 0;
+std::atomic<ULONGLONG> g_next_listener_log{0};
+
+void __fastcall hooked_dispatch(void* event) {
+    const ULONGLONG now = GetTickCount64();
+    ULONGLONG next = g_next_listener_log.load(std::memory_order_relaxed);
+    if (now >= next && g_next_listener_log.compare_exchange_strong(next, now + 5000)) {
+        uintptr_t range[2] = {};
+        auto list_range = reinterpret_cast<void(__fastcall*)(void*, void*)>(g_image_base + kListRangeRva);
+        list_range(reinterpret_cast<void*>(g_image_base + kInputListRva), range);
+        uintptr_t node = range[1];
+        const uintptr_t head = range[0] + 0x20;
+        for (int n = 0; node != head && n < 32; ++n) {
+            const uintptr_t obj = mem::rdp(node + 0x14);
+            const uintptr_t vt = obj ? mem::rdp(obj) : 0;
+            const uintptr_t fn = vt ? mem::rdp(vt + 0x28) : 0;
+            log("tpp: input listener %p vtable %p handler %s (event %p)", reinterpret_cast<void*>(obj),
+                reinterpret_cast<void*>(vt), mem::module_offset(fn).c_str(), event);
+            node = mem::rdp(node + 8);
+        }
+    }
+    g_original_dispatch(event);
+}
+
+bool find_and_hook_dispatch() {
+    std::vector<uint8_t> bytes, mask;
+    mem::parse_pattern(kDispatchPattern, bytes, mask);
+    const auto sections = mem::code_sections(reinterpret_cast<uintptr_t>(GetModuleHandleW(nullptr)));
+    const auto hits = mem::find_pattern(sections, bytes.data(), mask.data(), bytes.size());
+    if (hits.size() != 1) {
+        log("tpp: input dispatch %s: no listener names", hits.empty() ? "not found" : "not unique");
+        return false;
+    }
+    g_image_base = hits[0] - kDispatchRva;
+    if (!hooks::hook_function(reinterpret_cast<void*>(hits[0]), reinterpret_cast<void*>(&hooked_dispatch),
+                              reinterpret_cast<void**>(&g_original_dispatch))) {
+        log("tpp: input dispatch hook failed at %s", mem::module_offset(hits[0]).c_str());
+        return false;
+    }
+    log("tpp: input dispatch hooked at %s (diagnostic)", mem::module_offset(hits[0]).c_str());
+    return true;
+}
+
 bool find_and_hook_copy() {
     std::vector<uint8_t> bytes, mask;
     mem::parse_pattern(kCopyPattern, bytes, mask);
@@ -172,6 +223,7 @@ public:
         zoom_reference_ = fov::reference_setting();
         find_and_hook_copy();  // in DllMain: the copy hook only reads the camera's FOV
         find_and_hook_update();
+        find_and_hook_dispatch();
         writewatch::provide("cam", [] { return g_controller.load(); });
     }
     void settings_changed() override { zoom_reference_ = fov::reference_setting(); }
