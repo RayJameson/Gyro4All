@@ -141,7 +141,8 @@ bool find_and_hook_update() {
 
 // Input event dispatch (FUN_140031af0): walks the registered input listeners and calls vtable[0x28] on each with
 // the event struct. Hooking it names the listeners (one of them turns the camera from the mouse/stick).
-constexpr const char* kDispatchPattern = "40 53 48 83 EC 40 48 C7 44 24 20 FE FF FF FF 48 8B D9";
+constexpr const char* kDispatchPattern =
+    "40 53 48 83 EC 40 48 C7 44 24 20 FE FF FF FF 48 8B D9 8B 05 58 8B B2 02 A8 01 75 22";
 constexpr uintptr_t kDispatchRva = 0x31AF0;
 constexpr uintptr_t kListRangeRva = 0x25110;   // FUN_140025110(list, out {head, begin})
 constexpr uintptr_t kInputListRva = 0x2B5A5F0;  // DAT_142b5a5f0
