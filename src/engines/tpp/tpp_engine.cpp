@@ -17,8 +17,8 @@
 //
 // MGSV pumps messages with GetMessageW (not PeekMessageW), so the core's PeekMessageW frame hook never fires: this
 // module drives the gyro frame itself (Engine::frame_source), from the per-frame copy hook. The copy runs on more
-// than one thread, so the frame is run on whichever thread copies the active camera (serialized by a mutex and the
-// core's own 0.5 ms throttle).
+// than one thread, so the frame is run on whichever thread copies the active camera (a non-blocking try-lock keeps
+// GyroLib to one thread at a time, and the core's own 0.5 ms throttle dedupes close calls).
 // Offline single-player only: never use in MGO / FOB (online).
 #include "tpp.hpp"
 
@@ -35,7 +35,6 @@
 #include <cstdint>
 #include <cwchar>
 #include <format>
-#include <mutex>
 #include <numbers>
 #include <optional>
 #include <string>
@@ -58,7 +57,43 @@ std::atomic<double> g_yaw{0};        // radians, the gyro's turn since the hook 
 std::atomic<double> g_pitch{0};
 
 Engine::FrameFn g_frame = nullptr;
-std::mutex g_frame_mutex;  // serializes g_frame() across the copy's threads
+// Non-blocking try-lock: only one thread runs g_frame() at a time. A mutex deadlocks here (g_frame() can re-enter
+// the copy hook), and a fixed "game thread" stops when the menu camera does; whichever thread copies the active
+// camera runs the frame.
+std::atomic<bool> g_frame_busy{false};
+
+// Diagnostic: which threads call the copy hook and how often (logged every 10 s).
+struct ThreadStats {
+    std::atomic<DWORD> thread{0};
+    std::atomic<uint32_t> calls{0};
+};
+ThreadStats g_threads[8];
+std::atomic<ULONGLONG> g_next_report{0};
+
+void note_call() {
+    const DWORD self = GetCurrentThreadId();
+    ThreadStats* slot = nullptr;
+    for (ThreadStats& t : g_threads) {
+        DWORD cur = t.thread.load(std::memory_order_relaxed);
+        if (cur == self) {
+            slot = &t;
+            break;
+        }
+        if (cur == 0 && t.thread.compare_exchange_strong(cur, self)) {
+            slot = &t;
+            break;
+        }
+    }
+    if (slot) slot->calls.fetch_add(1, std::memory_order_relaxed);
+    const ULONGLONG now = GetTickCount64();
+    ULONGLONG next = g_next_report.load(std::memory_order_relaxed);
+    if (now < next || !g_next_report.compare_exchange_strong(next, now + 10000)) return;
+    std::string line;
+    for (ThreadStats& t : g_threads)
+        if (const DWORD tid = t.thread.load())
+            line += std::format(" {}:{}", tid, t.calls.exchange(0));
+    log("tpp: camera copy calls in the last 10 s (thread:calls):%s", line.c_str());
+}
 
 using CopyFn = void(__fastcall*)(void* camera, void* transform);
 CopyFn g_original = nullptr;
@@ -98,9 +133,11 @@ void rotate_camera(float q[4], float yaw, float pitch) {
 // __fastcall: rcx = camera struct, rdx = source transform. Runs once per frame per camera. Drives the gyro frame,
 // lets the game write the quaternion, then rotates it by the gyro.
 void __fastcall hooked_copy(void* camera, void* transform) {
-    {
-        std::lock_guard lock(g_frame_mutex);
+    note_call();
+    bool expected = false;
+    if (g_frame_busy.compare_exchange_strong(expected, true)) {
         if (g_frame) g_frame();  // read_frame -> GyroLib -> apply (accumulates g_yaw/g_pitch)
+        g_frame_busy.store(false, std::memory_order_release);
     }
     g_original(camera, transform);
     const uintptr_t cam = reinterpret_cast<uintptr_t>(camera);
