@@ -16,9 +16,10 @@
 // focal length of a 24 x 36 mm lens (higher = more zoomed).
 //
 // MGSV pumps messages with GetMessageW (not PeekMessageW), so the core's PeekMessageW frame hook never fires: this
-// module drives the gyro frame itself (Engine::frame_source), from the per-frame copy hook. The copy runs on more
-// than one thread, so the frame is run on whichever thread copies the active camera (a non-blocking try-lock keeps
-// GyroLib to one thread at a time, and the core's own 0.5 ms throttle dedupes close calls).
+// module drives the gyro frame itself (Engine::frame_source), on a thread of its own (frame_thread). The copy hook
+// runs on several game threads (the menu camera on the game thread, reflection cameras on render workers; the menu's
+// game thread stops copying in gameplay), so it must not run the frame: GyroLib needs one thread for its lifetime
+// (a second thread's SDL pump fails with -1 and disables the gyro for the session). The hook only applies the turn.
 // Offline single-player only: never use in MGO / FOB (online).
 #include "tpp.hpp"
 
@@ -53,14 +54,10 @@ constexpr double kFrameHalf = 18.0;
 constexpr double kDefaultFocal = 21.0;  // unzoomed third-person focal length
 
 std::atomic<uintptr_t> g_camera{0};  // the render camera struct, captured by the hook
-std::atomic<double> g_yaw{0};        // radians, the gyro's turn since the hook last applied it
+std::atomic<double> g_yaw{0};        // radians, the gyro's total turn (the offset from the game's own camera)
 std::atomic<double> g_pitch{0};
 
 Engine::FrameFn g_frame = nullptr;
-// Non-blocking try-lock: only one thread runs g_frame() at a time. A mutex deadlocks here (g_frame() can re-enter
-// the copy hook), and a fixed "game thread" stops when the menu camera does; whichever thread copies the active
-// camera runs the frame.
-std::atomic<bool> g_frame_busy{false};
 
 // Diagnostic: which threads call the copy hook and how often (logged every 10 s).
 struct ThreadStats {
@@ -98,6 +95,19 @@ void note_call() {
 using CopyFn = void(__fastcall*)(void* camera, void* transform);
 CopyFn g_original = nullptr;
 
+// The one thread that runs the gyro frame (Engine::frame_source).
+DWORD WINAPI frame_thread(void*) {
+    HANDLE timer = CreateWaitableTimerExW(nullptr, nullptr, CREATE_WAITABLE_TIMER_HIGH_RESOLUTION, TIMER_ALL_ACCESS);
+    log("tpp: gyro frame thread %lu (%s timer)", GetCurrentThreadId(), timer ? "high-resolution" : "Sleep");
+    LARGE_INTEGER due{};
+    due.QuadPart = -20000;  // 2 ms, in 100 ns units (the gyro samples ~160 times a second)
+    for (;;) {
+        if (timer && SetWaitableTimer(timer, &due, 0, nullptr, nullptr, FALSE)) WaitForSingleObject(timer, INFINITE);
+        else Sleep(2);
+        g_frame();
+    }
+}
+
 // A unit rotation quaternion (x,y,z,w) around the axis (ax,ay,az) by `angle` radians.
 void quat_axis(float ax, float ay, float az, float angle, float q[4]) {
     const float h = angle * 0.5f;
@@ -130,20 +140,15 @@ void rotate_camera(float q[4], float yaw, float pitch) {
     for (int i = 0; i < 4; ++i) q[i] = out[i];
 }
 
-// __fastcall: rcx = camera struct, rdx = source transform. Runs once per frame per camera. Drives the gyro frame,
-// lets the game write the quaternion, then rotates it by the gyro.
+// __fastcall: rcx = camera struct, rdx = source transform. Runs once per frame per camera. Lets the game write the
+// base quaternion, then applies the gyro's total turn on top of it.
 void __fastcall hooked_copy(void* camera, void* transform) {
     note_call();
-    bool expected = false;
-    if (g_frame_busy.compare_exchange_strong(expected, true)) {
-        if (g_frame) g_frame();  // read_frame -> GyroLib -> apply (accumulates g_yaw/g_pitch)
-        g_frame_busy.store(false, std::memory_order_release);
-    }
     g_original(camera, transform);
     const uintptr_t cam = reinterpret_cast<uintptr_t>(camera);
     g_camera.store(cam, std::memory_order_relaxed);
-    const double yaw = g_yaw.exchange(0.0);
-    const double pitch = g_pitch.exchange(0.0);
+    const double yaw = g_yaw.load(std::memory_order_relaxed);
+    const double pitch = g_pitch.load(std::memory_order_relaxed);
     if ((yaw != 0.0 || pitch != 0.0) && cam) {
         float q[4];
         if (mem::rd(cam + kQuatOff, q)) {
@@ -188,11 +193,15 @@ public:
 
     std::vector<ViewInfo> views() const override { return {{1, "Default", 0, true}}; }
 
-    // MGSV uses GetMessageW, so the core's PeekMessageW hook never fires: this module drives the frame from the
-    // camera copy hook.
+    // MGSV uses GetMessageW, so the core's PeekMessageW hook never fires: this module drives the frame on frame_thread.
     bool frame_source(FrameFn frame) override {
         g_frame = frame;
-        return true;
+        if (HANDLE thread = CreateThread(nullptr, 0, &frame_thread, nullptr, 0, nullptr)) {
+            CloseHandle(thread);
+            return true;
+        }
+        log("tpp: can't start the gyro frame thread (error %lu); no gyro frame", GetLastError());
+        return false;
     }
 
     EngineFrame read_frame() override {
