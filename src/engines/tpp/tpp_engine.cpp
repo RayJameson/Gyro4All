@@ -59,6 +59,7 @@ UpdateFn g_original_update = nullptr;
 std::atomic<uintptr_t> g_controller{0};
 std::atomic<ULONGLONG> g_next_update_log{0};
 std::atomic<ULONGLONG> g_next_b0_request{0};
+std::atomic<uintptr_t> g_listener{0};  // the input manager listener object (hooked_dispatch)
 
 void __fastcall hooked_update(void* self) {
     const uintptr_t ctrl = reinterpret_cast<uintptr_t>(self);
@@ -157,7 +158,6 @@ constexpr uintptr_t kInputListRva = 0x2B5A5F0;  // DAT_142b5a5f0
 using DispatchFn = void(__fastcall*)(void* event);
 DispatchFn g_original_dispatch = nullptr;
 uintptr_t g_image_base = 0;
-std::atomic<uintptr_t> g_listener{0};
 std::atomic<ULONGLONG> g_next_listener_log{0};
 
 void __fastcall hooked_dispatch(void* event) {
