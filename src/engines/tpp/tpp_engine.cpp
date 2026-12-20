@@ -71,15 +71,13 @@ void __fastcall hooked_update(void* self) {
         mem::rd(ctrl + 0xC0, c);
         mem::rd(ctrl + 0xD0, f);
     }
-    // Keep a watch armed during gameplay (the delta often reads identity between input updates, so it can't gate
-    // this): alternate between the look-delta field and the orientation state it feeds. Requests are dropped while
-    // armed, so the next one arms when a window ends.
+    // No hardware breakpoints here: watching +0xB0 (written every UpdateCamera call) crashed the game. Just log
+    // when the look delta is not identity, so we can tell whether the game even uses it while the camera turns.
+    const bool turned = d[0] * d[0] + d[1] * d[1] + d[2] * d[2] > 1e-8f;
     ULONGLONG req = g_next_request.load(std::memory_order_relaxed);
-    if (now >= req && g_next_request.compare_exchange_strong(req, now + 30000)) {
-        const bool delta = (req / 30000) % 2 == 0;
-        writewatch::request(delta ? "cam+1b0" : "cam+b0", 28,
-                            delta ? "tpp: who writes the look delta" : "tpp: who writes the camera orientation");
-    }
+    if (turned && now >= req && g_next_request.compare_exchange_strong(req, now + 250))
+        log("tpp: look delta self=%p 1b0=(%.4f %.4f %.4f %.4f) b0=(%.3f %.3f %.3f %.3f) c0=(%.3f %.3f %.3f %.3f)",
+            self, d[0], d[1], d[2], d[3], b[0], b[1], b[2], b[3], c[0], c[1], c[2], c[3]);
     ULONGLONG next = g_next_update_log.load(std::memory_order_relaxed);
     if (ctrl && now >= next && g_next_update_log.compare_exchange_strong(next, now + 2000)) {
         log("tpp: update self=%p tid=%lu 1b0=(%.3f %.3f %.3f %.3f) b0=(%.3f %.3f %.3f %.3f) c0=(%.3f %.3f %.3f %.3f) d0=(%.3f %.3f %.3f %.3f)",
