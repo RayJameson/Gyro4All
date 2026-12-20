@@ -53,6 +53,12 @@ std::atomic<double> g_pitch{0};
 using CopyFn = void(__fastcall*)(void* camera, void* transform);
 CopyFn g_original = nullptr;
 
+// MGSV pumps messages with GetMessageW, not PeekMessageW, so the core's PeekMessageW frame hook never fires: this
+// module supplies the gyro frame itself (Engine::frame_source), from the per-frame camera copy hook, on its thread.
+Engine::FrameFn g_frame = nullptr;
+std::atomic<DWORD> g_frame_thread{0};
+std::atomic<bool> g_other_thread_logged{false};
+
 // A unit rotation quaternion (x,y,z,w) around the axis (ax,ay,az) by `angle` radians.
 void quat_axis(float ax, float ay, float az, float angle, float q[4]) {
     const float h = angle * 0.5f;
@@ -85,8 +91,21 @@ void rotate_camera(float q[4], float yaw, float pitch) {
     for (int i = 0; i < 4; ++i) q[i] = out[i];
 }
 
-// __fastcall: rcx = camera struct, rdx = source transform. The game wrote the quaternion; rotate it by the gyro.
+// __fastcall: rcx = camera struct, rdx = source transform. Runs once per frame for the main camera. Drives the gyro
+// frame (on the thread that first calls it), lets the game write the quaternion, then rotates it by the gyro.
 void __fastcall hooked_copy(void* camera, void* transform) {
+    const DWORD thread = GetCurrentThreadId();
+    DWORD expected = 0;
+    if (g_frame_thread.compare_exchange_strong(expected, thread)) {
+        log("tpp: first gyro frame on thread %lu", thread);
+        expected = thread;
+    }
+    if (expected == thread && g_frame) {
+        g_frame();  // read_frame -> GyroLib -> apply (accumulates g_yaw/g_pitch)
+    } else if (!g_other_thread_logged.exchange(true)) {
+        log("tpp: camera copy also runs on thread %lu (gyro thread %lu); no gyro frame there", thread, expected);
+    }
+
     g_original(camera, transform);
     const uintptr_t cam = reinterpret_cast<uintptr_t>(camera);
     g_camera.store(cam, std::memory_order_relaxed);
@@ -128,16 +147,22 @@ public:
         return _wcsicmp(exe_path.c_str() + slash + 1, L"mgsvtpp.exe") == 0;
     }
 
-    void configure() override { zoom_reference_ = fov::reference_setting(); }
+    void configure() override {
+        zoom_reference_ = fov::reference_setting();
+        hooked_ = find_and_hook();  // in DllMain: the hook drives the gyro frame, so it can't wait for the first frame
+    }
     void settings_changed() override { zoom_reference_ = fov::reference_setting(); }
 
     std::vector<ViewInfo> views() const override { return {{1, "Default", 0, true}}; }
 
+    // MGSV uses GetMessageW, so the core's PeekMessageW hook never fires: this module drives the frame from the
+    // camera copy hook.
+    bool frame_source(FrameFn frame) override {
+        g_frame = frame;
+        return true;
+    }
+
     EngineFrame read_frame() override {
-        if (!tried_) {
-            tried_ = true;
-            hooked_ = find_and_hook();
-        }
         EngineFrame f;
         if (!hooked_) {
             f.in_game = true;
@@ -194,7 +219,7 @@ private:
         return z;
     }
 
-    bool tried_ = false, hooked_ = false;
+    bool hooked_ = false;
     double zoom_reference_ = 0;  // ZoomReferenceFOV= (horizontal degrees), 0: the default (focal 21)
 };
 
