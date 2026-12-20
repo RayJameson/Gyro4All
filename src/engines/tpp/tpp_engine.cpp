@@ -176,6 +176,19 @@ void __fastcall hooked_dispatch(void* event) {
             g_listener.store(obj, std::memory_order_relaxed);
             log("tpp: input listener %p vtable %p handler %s (event %p)", reinterpret_cast<void*>(obj),
                 reinterpret_cast<void*>(vt), mem::module_offset(fn).c_str(), event);
+            // The input manager's own mouse listeners (walked by FUN_140031900 on every mouse move): these get the
+            // cursor position and the dx/dy, so one of them turns the camera.
+            const uintptr_t head = obj + 0x68;
+            uintptr_t m = mem::rdp(head);
+            for (int i = 0; m && m != head && i < 32; ++i) {
+                const uintptr_t o = mem::rdp(m + 0x14);
+                const uintptr_t v = o ? mem::rdp(o) : 0;
+                const uintptr_t h = v ? mem::rdp(v + 0x18) : 0;
+                const uintptr_t flag = o ? mem::rdp(o + 0x18) : 0;
+                log("tpp: mouse listener %p vtable %p handler %s position=%s", reinterpret_cast<void*>(o),
+                    reinterpret_cast<void*>(v), mem::module_offset(h).c_str(), flag ? "clamped" : "normalized");
+                m = mem::rdp(m);
+            }
             node = mem::rdp(node + 8);
         }
     }
