@@ -95,6 +95,21 @@ void gyro_delta(float yaw, float pitch, float q[4]) {
 }
 
 void __fastcall hooked_look(void* outer, float* q) {
+    const uintptr_t o = reinterpret_cast<uintptr_t>(outer);
+    // Accumulate every distinct outer the look function is called with
+    bool found = false;
+    for (std::atomic<uintptr_t>& slot : g_seen_outer) {
+        uintptr_t cur = slot.load(std::memory_order_relaxed);
+        if (cur == o) { found = true; break; }
+        if (cur == 0 && slot.compare_exchange_strong(cur, o)) { found = true; break; }
+    }
+    if (!found) {
+        for (std::atomic<uintptr_t>& slot : g_seen_outer) {
+            uintptr_t cur = slot.load(std::memory_order_relaxed);
+            if (cur == 0) { slot.store(o, std::memory_order_relaxed); break; }
+        }
+    }
+
     const float yaw = g_pending_yaw.exchange(0, std::memory_order_relaxed);
     const float pitch = g_pending_pitch.exchange(0, std::memory_order_relaxed);
     if ((yaw != 0 || pitch != 0)) {
@@ -103,30 +118,21 @@ void __fastcall hooked_look(void* outer, float* q) {
         gyro_delta(yaw, pitch, delta);
         quat_mul(delta, in, out);
         for (int i = 0; i < 4; ++i) q[i] = out[i];
-        uintptr_t tgt = reinterpret_cast<uintptr_t>(outer) + 0x90;
-        mem::wr(tgt, out[0]);
-        mem::wr(tgt + 4, out[1]);
-        mem::wr(tgt + 8, out[2]);
-        mem::wr(tgt + 12, out[3]);
-        const ULONGLONG now = GetTickCount64();
-        ULONGLONG next = g_next_look_log.load(std::memory_order_relaxed);
-        if (now >= next && g_next_look_log.compare_exchange_strong(next, now + 1000)) {
-            log("tpp: look injected yaw=%.2f pitch=%.2f q=(%.3f %.3f %.3f %.3f) -> (%.3f %.3f %.3f %.3f) wrote to outer+0x90", yaw, pitch,
-                in[0], in[1], in[2], in[3], out[0], out[1], out[2], out[3]);
+        // Write the turned quaternion to every known camera outer's +0x90 state
+        for (std::atomic<uintptr_t>& slot : g_seen_outer) {
+            uintptr_t tgt = slot.load(std::memory_order_relaxed);
+            if (tgt != 0) {
+                mem::wr(tgt + 0x90, out[0]);
+                mem::wr(tgt + 0x94, out[1]);
+                mem::wr(tgt + 0x98, out[2]);
+                mem::wr(tgt + 0x9C, out[3]);
+            }
         }
-    }
-    const float pitch = g_pending_pitch.exchange(0, std::memory_order_relaxed);
-    if ((yaw != 0 || pitch != 0) && reinterpret_cast<uintptr_t>(outer) == g_outer.load(std::memory_order_relaxed)) {
-        float delta[4], out[4], in[4];
-        for (int i = 0; i < 4; ++i) in[i] = q[i];
-        gyro_delta(yaw, pitch, delta);
-        quat_mul(delta, in, out);  // left-multiply: the turn in the same space as the game's own look delta
-        for (int i = 0; i < 4; ++i) q[i] = out[i];
         const ULONGLONG now = GetTickCount64();
         ULONGLONG next = g_next_look_log.load(std::memory_order_relaxed);
         if (now >= next && g_next_look_log.compare_exchange_strong(next, now + 1000)) {
-            log("tpp: look injected yaw=%.2f pitch=%.2f q=(%.3f %.3f %.3f %.3f) -> (%.3f %.3f %.3f %.3f)", yaw, pitch,
-                in[0], in[1], in[2], in[3], out[0], out[1], out[2], out[3]);
+            log("tpp: look injected yaw=%.2f pitch=%.2f q=(%.3f %.3f %.3f %.3f) -> (%.3f %.3f %.3f %.3f) to %d cameras", yaw, pitch,
+                in[0], in[1], in[2], in[3], out[0], out[1], out[2], out[3], (int)g_seen_outer.size());
         }
     }
     g_original_look(outer, q);
