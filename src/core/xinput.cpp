@@ -76,7 +76,7 @@ F original(F& slot, const char* function, const char* fallback_dll, WORD ordinal
 // ------------------------------------------------------------------ state shown to the game
 
 std::mutex g_mutex;          // guards g_exposed, g_slot, g_state
-bool g_exposed = false;      // the pad is shown to the game as XInput controller g_slot
+std::atomic<bool> g_exposed{false};      // the pad is shown to the game as XInput controller g_slot
 DWORD g_slot = 0;
 XINPUT_STATE g_state{};      // last state built on the game thread (neutral while the GyroLib panel is open); includes
                              // the Guide bit, which only XInputGetStateEx reports
@@ -234,19 +234,32 @@ constexpr WORD kXInputOf[] = {XINPUT_GAMEPAD_A, XINPUT_GAMEPAD_B, XINPUT_GAMEPAD
 // A real XInput controller (Xbox pad, Steam Input, a remapper) as the game reads it: idle while GyroLib's panel has
 // the controller (GyroLib may be reading that same pad through SDL; still connected, so the game doesn't pause), and
 // with long-press blocking applied while the selected controller is a real XInput one.
-DWORD real_state(DWORD result, XINPUT_STATE* state) {
+DWORD real_state(DWORD result, XINPUT_STATE* state, DWORD user = 0) {
     if (result != ERROR_SUCCESS || !state) return result;
     if (g_neutral.load(std::memory_order_relaxed)) {
         std::memset(&state->Gamepad, 0, sizeof(state->Gamepad));
-    } else if (g_real_filter.load(std::memory_order_relaxed)) {
-        const uint32_t hide = g_hide.load(std::memory_order_relaxed), tap = g_tap.load(std::memory_order_relaxed);
-        for (unsigned n = 0; n < std::size(kXInputOf); ++n) {
-            if (hide & (1u << n)) state->Gamepad.wButtons &= ~kXInputOf[n];
-            if (tap & (1u << n)) state->Gamepad.wButtons |= kXInputOf[n];
+    } else {
+        const bool filter = g_real_filter.load(std::memory_order_relaxed);
+        if (filter) {
+            const uint32_t hide = g_hide.load(std::memory_order_relaxed), tap = g_tap.load(std::memory_order_relaxed);
+            for (unsigned n = 0; n < std::size(kXInputOf); ++n) {
+                if (hide & (1u << n)) state->Gamepad.wButtons &= ~kXInputOf[n];
+                if (tap & (1u << n)) state->Gamepad.wButtons |= kXInputOf[n];
+            }
+            if (g_real_stick_hide.load(std::memory_order_relaxed)) state->Gamepad.sThumbRX = state->Gamepad.sThumbRY = 0;
         }
-        state->dwPacketNumber += g_mask_changes.load(std::memory_order_relaxed);
-        if (g_real_stick_hide.load(std::memory_order_relaxed)) state->Gamepad.sThumbRX = state->Gamepad.sThumbRY = 0;
-        add_stick(state->Gamepad);
+        // The stick fallback's deflection also goes to the real XInput slot the game reads when Gyro4All isn't
+        // showing the selected pad as its own XInput controller (e.g. a Valve pad read through HID, with Steam's
+        // virtual XInput pad standing in for it under Wine).
+        if (filter || !g_exposed.load(std::memory_order_relaxed)) {
+            if (g_stick_x.load(std::memory_order_relaxed) != 0 || g_stick_y.load(std::memory_order_relaxed) != 0) {
+                static std::atomic<bool> logged[4];
+                if (user < 4 && !logged[user].exchange(true))
+                    log("xinput: stick fallback added to the real XInput controller in slot %lu", user);
+            }
+            add_stick(state->Gamepad);
+            state->dwPacketNumber += g_mask_changes.load(std::memory_order_relaxed);
+        }
     }
     return result;
 }
@@ -266,7 +279,7 @@ DWORD get_state(GetState_t real, DWORD user, XINPUT_STATE* state) {
     note_buffer(g_state_buffer, g_state_on_stack, state);
     if (our_state(user, state, false)) return ERROR_SUCCESS;
     if (hidden_slot(user)) return ERROR_DEVICE_NOT_CONNECTED;
-    return real_state(real ? real(user, state) : ERROR_DEVICE_NOT_CONNECTED, state);
+    return real_state(real ? real(user, state) : ERROR_DEVICE_NOT_CONNECTED, state, user);
 }
 
 // XInputTrace=1: the game's first calls through Gyro4All's hooks, with their slot, answer and caller (the trace's own
@@ -290,7 +303,7 @@ DWORD WINAPI hk_get_state_ex(DWORD user, XINPUT_STATE* state) {
     if (our_state(user, state, true)) return ERROR_SUCCESS;
     if (hidden_slot(user)) return ERROR_DEVICE_NOT_CONNECTED;
     GetState_t real = original(g_get_state_ex, "XInputGetStateEx", "xinput1_4.dll", 100);
-    return real_state(real ? real(user, state) : ERROR_DEVICE_NOT_CONNECTED, state);
+    return real_state(real ? real(user, state) : ERROR_DEVICE_NOT_CONNECTED, state, user);
 }
 
 DWORD set_state(SetState_t real, DWORD user, XINPUT_VIBRATION* vibration) {
