@@ -103,10 +103,15 @@ void __fastcall hooked_look(void* outer, float* q) {
         gyro_delta(yaw, pitch, delta);
         quat_mul(delta, in, out);
         for (int i = 0; i < 4; ++i) q[i] = out[i];
+        uintptr_t tgt = reinterpret_cast<uintptr_t>(outer) + 0x90;
+        mem::wr(tgt, out[0]);
+        mem::wr(tgt + 4, out[1]);
+        mem::wr(tgt + 8, out[2]);
+        mem::wr(tgt + 12, out[3]);
         const ULONGLONG now = GetTickCount64();
         ULONGLONG next = g_next_look_log.load(std::memory_order_relaxed);
         if (now >= next && g_next_look_log.compare_exchange_strong(next, now + 1000)) {
-            log("tpp: look injected yaw=%.2f pitch=%.2f q=(%.3f %.3f %.3f %.3f) -> (%.3f %.3f %.3f %.3f)", yaw, pitch,
+            log("tpp: look injected yaw=%.2f pitch=%.2f q=(%.3f %.3f %.3f %.3f) -> (%.3f %.3f %.3f %.3f) wrote to outer+0x90", yaw, pitch,
                 in[0], in[1], in[2], in[3], out[0], out[1], out[2], out[3]);
         }
     }
