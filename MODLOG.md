@@ -3,6 +3,51 @@
 Goal: Controller gyro turns the real game camera in any single-player game (or multiplayer without anti cheat), without mouse emulation 
 or gyro to stick.
 
+## 2027-01-01: Metal Gear Solid V: The Phantom Pain (Steam, EN 1.0.15.4): new x64 module `mgsvTpp`
+
+- Fox Engine, x64, Direct3D 11. Offsets from the exe base, read from the disassembly; starting points from PhantomRing, tpp-mod and MGS5VR
+  (`docs/CREDITS.md`).
+- **The look function: `exe+0x11115A0`, `void look(camera, float x, float y, float dt, pad)`**, for the mouse and the stick alike. The way to it, every
+  frame: `exe+0x9C1F00` (player update), `exe+0x9CCB60` (mouse update), `exe+0x1206A00` (pad update), `exe+0x1123390` (the camera's vtable `+0x90`).
+  It adds the look to the camera's angles, wraps them, then limits them (pitch `exe+0x1025510`, yaw `exe+0x9BD6C0`).
+- Player camera (vtable `exe+0x23B8218`): pitch `+0x290` (down positive) and yaw `+0x294` (left positive), float radians; `+0x224` bit 5, the player turned
+  it; `+0x814` bits 0 and 1, look X / Y masked; `+0x380`, the render camera, its focal length at `+0x0C` (21 normally, 36 mm wide frame).
+- **Module `mgsvTpp`** (`src/engines/mgsvTpp/`): hooks that function (one code pattern) and adds the gyro's turn to both angles before the original runs. So the
+  turn is 1:1, the game's limits apply to it, and the gamepad stays the active device: the button prompts don't change.
+- Gate: no view when the function hasn't run for 250 ms (cutscenes, loading) or while the look is masked (menus). A turn the camera didn't take is dropped.
+- The game takes its messages with `GetMessageW`, so the core's `PeekMessageW` frame hook never fires: the module runs the gyro frame on its own thread,
+  every 2 ms (`Engine::frame_source`).
+- Dead ends:
+  - The render camera's quaternion (`+0xF0`, written at `exe+0x44E960`) is an output: turning it turns the picture, not the orbit.
+  - The quaternions around `exe+0x111CBA0` and `exe+0x101C3F0` belong to the camera animation player: only the menu's camera moved.
+  - Adding to the game's mouse input: it ignores the mouse's look while the gamepad is the active device (pad object `+0x488`, bit `0x40`).
+  - Hardware breakpoints crash the game.
+- In game (Linux, Proton Experimental, Steam Controller `28DE:1304` over its wireless puck): the gyro turns the camera in play. Zoom compensation in the log: vertical FOV 51.5 to
+  31.4, gyro x0.583. Panel (D3D11) drawn.
+- Steam Input mouse, Convert movement: works, started from Steam. About 2750 mouse motions converted in 10 s. The core drops `WM_INPUT` messages only in its
+  `PeekMessage` hooks, so this game still gets them, emptied; no harm seen.
+- **Vehicle view** (id 2; default: hold R1, the binoculars, in vehicles too). With the gyro on L2 on foot, it also came on in a car, where L2 is the brake; L1
+  fires a tank's cannon. What the player rides: `playerVehicleGameObjectId`, uint16 at `[exe+0x2C16920]+0x110`, its type in the upper 7 bits. Read in
+  the running game: a car `0x6404`, a tank `0x6400`. Names by type at `exe+0x2A7C690`: 50 `VEHICLE` (the view's only type), 44 `WALKERGEAR2` (D-Walker)
+  and 13 `HORSE2` keep the on-foot view (D-Walker aims as on foot). In game: works in a car, a tank and on D-Walker, the binoculars
+  included; the log shows the view change on getting in and out.
+- **Mounted gun** (the helicopter's): no gyro, as the look function doesn't run there. The gun's state function does: `exe+0x1221920`,
+  `void (object, uint32 player, uint32 event, data)`, event 0 being the frame's update. It isn't in a vtable: `exe+0x121E180` returns the state functions by
+  number, and the current one is the first field of the player's slot (slots at object `+0x78`, `0x1D0` bytes each).
+  - In the slot: byte `+0x13` is 2 while aiming; pitch `+0x180` (down positive), yaw `+0x184` (left positive), float radians. The stick's speed is smoothed
+    (`+0x164`, `+0x168`) and added to them, then they are limited (55 and 80 degrees in the code). The camera's own angles stay at 0.
+  - Read in the running game at the gun: this state is the current one, and pitch 9.4 has the camera 10.2 degrees down.
+  - Hooked like the look function, with the on-foot view: L2 does nothing at the gun, R1 changes between third and first person. In game: works.
+- **Stationary guns**: the same, in another object of the same kind (`exe+0x12690A0` gives its state functions). Two of them have the same start (one
+  pattern, two matches) and layout, slots of `0x480` bytes: `exe+0x126F0F0`, the machine gun's, and `exe+0x126C570`, probably the anti-air gun's.
+  - In the slot: bit 0 of `+0x46C` is set while aiming; yaw `+0x290` (left positive), pitch `+0x294` (down positive), their limits at `+0x418` to `+0x424`.
+  - Watched in the running game at the machine gun, moved with the stick: both angles follow the camera's within 2 degrees, in third and first person.
+  - The camera's look mask (`+0x814`) is 3 there the whole time, paused or not, and 0 again on leaving: on these guns the module ignores it. The iDroid
+    doesn't open there, and a pause stops the updates. In game: the machine gun and the anti-air gun work.
+- Not checked: Windows, other controllers, Steam Input off (the Steam Controller always goes through it). Not done: `exe+0x1273160`, which has a distance (3 to 150) where the guns have a pitch (the
+  mortar?).
+- Offline only: nothing in the module turns the gyro off in FOB missions, which run in this same exe.
+
 ## 2026-12-31: Naughty Dog: gyro stopped after Alt+Tab with the pointer on another monitor
 
 - Part I, nightly 652f967 (1.19.0), Steam Controller with wireless receiver, Steam Input on. After returning to the
