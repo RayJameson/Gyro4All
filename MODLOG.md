@@ -44,7 +44,7 @@ or gyro to stick.
   - Watched in the running game at the machine gun, moved with the stick: both angles follow the camera's within 2 degrees, in third and first person.
   - The camera's look mask (`+0x814`) is 3 there the whole time, paused or not, and 0 again on leaving: on these guns the module ignores it. The iDroid
     doesn't open there, and a pause stops the updates. In game: the machine gun and the anti-air gun work.
-- Not checked: Windows, other controllers; with Steam Input off, anything but on foot. Not done: `exe+0x1273160`, which has a distance (3 to 150) where the guns have a pitch (the
+- Not checked: Windows, other controllers, Steam Input off (the Steam Controller always goes through it). Not done: `exe+0x1273160`, which has a distance (3 to 150) where the guns have a pitch (the
   mortar?).
 - Offline only: nothing in the module turns the gyro off in FOB missions, which run in this same exe.
 
