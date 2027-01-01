@@ -137,7 +137,8 @@ Key rules:
   aiming cameras' functions hooked through their RTTI vtables (`PL_PLG_CAM_TPS` slot 11, `PL_SUBCAM_NORMAL` slot 4),
   the gyro added to their angles. SteamStub exe: hooked on the first gyro frame.
 - `src/engines/tpp/`: Fox Engine, x64 (object library `gyro_tpp`): Metal Gear Solid V: The Phantom Pain. The player camera's look function
-  hooked (one code pattern), the gyro added to its pitch and yaw before the game adds the look; the gyro frame runs on a thread of its own.
+  hooked, and the mounted guns' state functions (found by code patterns), the gyro added to their pitch and yaw before the game adds the look; cars and
+  tanks have a view of their own. The gyro frame runs on a thread of its own.
 - `src/engines/chrome/`: Chrome Engine, 32-bit (object library `gyro_chrome`, x86 build only): Call of Juarez: Gunslinger.
   `PlayerDI`'s update hooked through its RTTI vtable, the gyro added to its angles. Bound in Blood: `PlayerBeingCoJ2`'s update, its look direction rotated. Call of Juarez (2006): the
   game's Java player through JNI (`java_view.cpp`).

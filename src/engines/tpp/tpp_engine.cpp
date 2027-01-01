@@ -8,11 +8,11 @@
 // stick alike: void look(camera, x, y, dt, pad). The gyro's turn is added to those two angles right before it runs, so
 // it is 1:1 (no stick curve, no smoothing), the game's own pitch and yaw limits apply to it, and the game still sees
 // the gamepad as the active device (its button prompts stay).
+// The game doesn't call it while something else has the camera (cutscenes, loading, scripted turns), and flags the look
+// axes as masked while a menu has the stick: that is the gyro's gate.
 // On a mounted gun the game adds the look to the gun's own two angles instead, in the player's state function for it (the
 // helicopter's: +0x1221920, the stationary ones': +0x126C570 and +0x126F0F0): the same is done there.
 // In a car or tank the gyro has a view of its own: L2, a usual aim button for the gyro on foot, is the brake there.
-// The game doesn't call it while something else has the camera (cutscenes, loading, scripted turns), and flags the look
-// axes as masked while a menu has the stick: that is the gyro's gate.
 //
 // MGSV pumps messages with GetMessageW, so the core's PeekMessageW frame hook never fires: this module runs the gyro
 // frame on a thread of its own (GyroLib needs one thread for its lifetime).
