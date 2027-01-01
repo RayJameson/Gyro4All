@@ -8,6 +8,8 @@
 // stick alike: void look(camera, x, y, dt, pad). The gyro's turn is added to those two angles right before it runs, so
 // it is 1:1 (no stick curve, no smoothing), the game's own pitch and yaw limits apply to it, and the game still sees
 // the gamepad as the active device (its button prompts stay).
+// On a mounted gun (the helicopter's) the game adds the look to the gun's own two angles instead, in the state function of
+// +0x1221920: the same is done there.
 // In a car or tank the gyro has a view of its own: L2, a usual aim button for the gyro on foot, is the brake there.
 // The game doesn't call it while something else has the camera (cutscenes, loading, scripted turns), and flags the look
 // axes as masked while a menu has the stick: that is the gyro's gate.
@@ -40,6 +42,8 @@ namespace {
 
 constexpr const char* kLookPattern =
     "48 8B C4 F3 0F 11 58 20 53 48 81 EC C0 00 00 00 0F 29 70 E8 0F 29 78 D8 44 0F 29 50 A8 8B 81 14 08 00 00 48 8B D9";
+constexpr const char* kGunPattern =
+    "48 8B C4 55 56 57 41 54 41 55 41 56 41 57 48 8D A8 C8 FD FF FF 48 81 EC 00 03 00 00 48 C7 45 90 FE FF FF FF 48 89 58 18";
 // Loads the pointer to the script variables (Lua's `vars`), then adds playerVehicleGameObjectId's offset.
 constexpr const char* kVehicleIdPattern = "4C 8B 05 ?? ?? ?? ?? 49 81 C0 10 01 00 00 8B 15";
 constexpr uintptr_t kVehicleIdOff = 0x110;  // uint16, what the player rides
@@ -50,6 +54,13 @@ constexpr uintptr_t kYawOff = 0x294;        // float, radians, left positive
 constexpr uintptr_t kLensOff = 0x380;       // render camera
 constexpr uintptr_t kLookMaskOff = 0x814;   // bits 0 and 1: look X / Y masked
 constexpr uintptr_t kFocalOff = 0x0C;       // in the render camera: focal length (float, 36 mm wide frame)
+// The mounted gun's state: one slot per player.
+constexpr uintptr_t kGunSlotsOff = 0x78;    // the slots, in the state function's object
+constexpr uintptr_t kGunSlotSize = 0x1D0;
+constexpr uintptr_t kGunFirstOff = 0x24;    // in the object at +0x38: the first slot's player
+constexpr uintptr_t kGunPhaseOff = 0x13;    // in the slot: 2 = the player aims the gun (not getting on or off)
+constexpr uintptr_t kGunPitchOff = 0x180;   // float, radians, down positive
+constexpr uintptr_t kGunYawOff = 0x184;     // float, radians, left positive
 constexpr double kFrameHalf = 18.0;
 constexpr double kDefaultFocal = 21.0;      // the game's own reference: it scales look input by 21 / focal length
 constexpr ULONGLONG kLookTimeoutMs = 250;   // no look update for this long: the player doesn't have the camera
@@ -63,30 +74,55 @@ static_assert(!is_vehicle(0x5800) && !is_vehicle(0x1A00) && !is_vehicle(0xFFFF))
 
 using LookFn = void(__fastcall*)(uintptr_t camera, float x, float y, float dt, void* pad);
 LookFn g_original_look = nullptr;
+using GunFn = void(__fastcall*)(uintptr_t self, uint32_t player, uint32_t event, void* data);
+GunFn g_original_gun = nullptr;
 std::atomic<float> g_pending_pitch{0}, g_pending_yaw{0};  // radians, in the camera's senses
 std::atomic<float> g_pitch{0}, g_yaw{0}, g_focal{0};      // after the last look update
 std::atomic<ULONGLONG> g_last_look{0};
+std::atomic<bool> g_on_gun{false};
 
 Engine::FrameFn g_frame = nullptr;
 
-void __fastcall hooked_look(uintptr_t camera, float x, float y, float dt, void* pad) {
-    float& pitch = *reinterpret_cast<float*>(camera + kPitchOff);
-    float& yaw = *reinterpret_cast<float*>(camera + kYawOff);
-    if (!(*reinterpret_cast<uint32_t*>(camera + kLookMaskOff) & 3)) {
-        const float turn_pitch = g_pending_pitch.exchange(0), turn_yaw = g_pending_yaw.exchange(0);
-        if (turn_pitch != 0 || turn_yaw != 0) {
-            pitch += turn_pitch;
-            yaw += turn_yaw;
-            *reinterpret_cast<uint32_t*>(camera + kFlagsOff) |= 0x20;
-        }
-        if (g_last_look.exchange(GetTickCount64()) == 0)
-            log("mgsv_tpp: player camera %p on thread %lu", reinterpret_cast<void*>(camera), GetCurrentThreadId());
-    }
-    g_original_look(camera, x, y, dt, pad);  // adds the stick or mouse, wraps and limits both angles
+// Right before the game adds the look to two angles: the gyro's turn, unless the look is masked. True: turned.
+bool add_turn(uintptr_t camera, float& pitch, float& yaw, bool gun) {
+    if (*reinterpret_cast<uint32_t*>(camera + kLookMaskOff) & 3) return false;
+    if (g_last_look.exchange(GetTickCount64()) == 0)
+        log("mgsv_tpp: player camera %p on thread %lu", reinterpret_cast<void*>(camera), GetCurrentThreadId());
+    g_on_gun = gun;
+    const float turn_pitch = g_pending_pitch.exchange(0), turn_yaw = g_pending_yaw.exchange(0);
+    pitch += turn_pitch;
+    yaw += turn_yaw;
+    return turn_pitch != 0 || turn_yaw != 0;
+}
+
+// Right after it: what the log and the zoom compensation read.
+void after_look(uintptr_t camera, float pitch, float yaw) {
     g_pitch = pitch;
     g_yaw = yaw;
     if (const uintptr_t lens = *reinterpret_cast<uintptr_t*>(camera + kLensOff))
         g_focal = *reinterpret_cast<float*>(lens + kFocalOff);
+}
+
+void __fastcall hooked_look(uintptr_t camera, float x, float y, float dt, void* pad) {
+    float& pitch = *reinterpret_cast<float*>(camera + kPitchOff);
+    float& yaw = *reinterpret_cast<float*>(camera + kYawOff);
+    if (add_turn(camera, pitch, yaw, false)) *reinterpret_cast<uint32_t*>(camera + kFlagsOff) |= 0x20;
+    g_original_look(camera, x, y, dt, pad);  // adds the stick or mouse, wraps and limits both angles
+    after_look(camera, pitch, yaw);
+}
+
+void __fastcall hooked_gun(uintptr_t self, uint32_t player, uint32_t event, void* data) {
+    const auto ptr = [](uintptr_t at) { return *reinterpret_cast<uintptr_t*>(at); };
+    const uint32_t first = *reinterpret_cast<uint32_t*>(ptr(self + 0x38) + kGunFirstOff);
+    const uintptr_t slot = ptr(self + kGunSlotsOff) + uintptr_t(player - first) * kGunSlotSize;
+    if (event != 0 || *reinterpret_cast<uint8_t*>(slot + kGunPhaseOff) != 2)  // 0: the frame's update
+        return g_original_gun(self, player, event, data);
+    const uintptr_t camera = ptr(ptr(ptr(self + 8) + 0x138) + 0xB8) - 0x20;  // the game's own way to it in this function
+    float& pitch = *reinterpret_cast<float*>(slot + kGunPitchOff);
+    float& yaw = *reinterpret_cast<float*>(slot + kGunYawOff);
+    add_turn(camera, pitch, yaw, true);
+    g_original_gun(self, player, event, data);  // adds the stick or mouse, wraps and limits both angles
+    after_look(camera, pitch, yaw);
 }
 
 bool player_has_camera() {
@@ -107,6 +143,26 @@ DWORD WINAPI frame_thread(void*) {
     }
 }
 
+// The one place in the game's code a pattern matches, 0 if none or several.
+uintptr_t find_one(const char* pattern) {
+    std::vector<uint8_t> bytes, mask;
+    mem::parse_pattern(pattern, bytes, mask);
+    const auto sections = mem::code_sections(reinterpret_cast<uintptr_t>(GetModuleHandleW(nullptr)));
+    const auto hits = mem::find_pattern(sections, bytes.data(), mask.data(), bytes.size());
+    return hits.size() == 1 ? hits[0] : 0;
+}
+
+template <class Fn>
+void hook(const char* what, const char* pattern, Fn hooked, Fn& original) {
+    const uintptr_t at = find_one(pattern);
+    if (!at)
+        log("mgsv_tpp: %s not found or not unique (another build?): no gyro there", what);
+    else if (!hooks::hook_function(reinterpret_cast<void*>(at), reinterpret_cast<void*>(hooked), reinterpret_cast<void**>(&original)))
+        log("mgsv_tpp: %s hook failed at %s: no gyro there", what, mem::module_offset(at).c_str());
+    else
+        log("mgsv_tpp: %s hooked at %s", what, mem::module_offset(at).c_str());
+}
+
 double horizontal_fov(double focal) { return 2 * std::atan(kFrameHalf / focal) * 180 / std::numbers::pi; }
 
 class MgsvTppEngine final : public Engine {
@@ -120,24 +176,11 @@ public:
 
     void configure() override {
         zoom_reference_ = fov::reference_setting();
-        std::vector<uint8_t> bytes, mask;
-        mem::parse_pattern(kLookPattern, bytes, mask);
-        const auto sections = mem::code_sections(reinterpret_cast<uintptr_t>(GetModuleHandleW(nullptr)));
-        const auto hits = mem::find_pattern(sections, bytes.data(), mask.data(), bytes.size());
-        if (hits.size() != 1) {
-            log("mgsv_tpp: camera look update %s (another build?): no gyro", hits.empty() ? "not found" : "not unique");
-        } else if (!hooks::hook_function(reinterpret_cast<void*>(hits[0]), reinterpret_cast<void*>(&hooked_look),
-                                         reinterpret_cast<void**>(&g_original_look))) {
-            log("mgsv_tpp: camera look update hook failed at %s: no gyro", mem::module_offset(hits[0]).c_str());
-        } else {
-            log("mgsv_tpp: camera look update hooked at %s", mem::module_offset(hits[0]).c_str());
-        }
-        bytes.clear();
-        mask.clear();
-        mem::parse_pattern(kVehicleIdPattern, bytes, mask);
-        const auto vars = mem::find_pattern(sections, bytes.data(), mask.data(), bytes.size());
+        hook("camera look update", kLookPattern, &hooked_look, g_original_look);
+        hook("mounted gun", kGunPattern, &hooked_gun, g_original_gun);
+        const uintptr_t vars = find_one(kVehicleIdPattern);
         int32_t rel = 0;
-        if (vars.size() == 1 && mem::rd(vars[0] + 3, rel)) vars_ptr_ = vars[0] + 7 + rel;
+        if (vars && mem::rd(vars + 3, rel)) vars_ptr_ = vars + 7 + rel;
         log("mgsv_tpp: vehicle id %s", vars_ptr_ ? "found" : "not found (another build?): the on-foot view in vehicles too");
     }
     void settings_changed() override { zoom_reference_ = fov::reference_setting(); }
@@ -162,7 +205,7 @@ public:
         f.in_game = player_has_camera();
         const bool vehicle = in_vehicle();
         f.view_id = !f.in_game ? 0 : vehicle ? kVehicleView : 1;
-        f.target = vehicle ? "player camera, in a vehicle" : "player camera";
+        f.target = g_on_gun ? "mounted gun" : vehicle ? "player camera, in a vehicle" : "player camera";
         // A turn the camera never took must not jump in when the player gets it back.
         if (!f.in_game) g_pending_pitch = g_pending_yaw = 0;
         f.zoom_fov = zoom_fov();
@@ -178,7 +221,7 @@ public:
     }
 
     std::string status_scene() const override {
-        return std::format("view={} pitch={:.1f} yaw={:.1f} focal={:.1f}", !player_has_camera() ? "none" : in_vehicle() ? "vehicle" : "player camera",
+        return std::format("view={} pitch={:.1f} yaw={:.1f} focal={:.1f}", !player_has_camera() ? "none" : g_on_gun ? "mounted gun" : in_vehicle() ? "vehicle" : "player camera",
                            g_pitch.load() * 180 / std::numbers::pi, g_yaw.load() * 180 / std::numbers::pi, g_focal.load());
     }
 
