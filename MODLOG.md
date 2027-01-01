@@ -37,9 +37,15 @@ or gyro to stick.
   - In the slot: byte `+0x13` is 2 while aiming; pitch `+0x180` (down positive), yaw `+0x184` (left positive), float radians. The stick's speed is smoothed
     (`+0x164`, `+0x168`) and added to them, then they are limited (55 and 80 degrees in the code). The camera's own angles stay at 0.
   - Read in the running game at the gun: this state is the current one, and pitch 9.4 has the camera 10.2 degrees down.
-  - Hooked like the look function, with the on-foot view: L2 does nothing at the gun, R1 changes between third and first person. Not tested in game yet.
-- Not checked: Windows, and other mounted weapons. `exe+0x1273160`, `exe+0x126C570` and `exe+0x126F0F0` read the look too (states of another such object,
-  `exe+0x12690A0`) and aren't hooked.
+  - Hooked like the look function, with the on-foot view: L2 does nothing at the gun, R1 changes between third and first person. In game: works.
+- **Stationary guns**: the same, in another object of the same kind (`exe+0x12690A0` gives its state functions). Two of them have the same start (one
+  pattern, two matches) and layout, slots of `0x480` bytes: `exe+0x126F0F0`, the machine gun's, and `exe+0x126C570`, another gun's (the anti-air one?).
+  - In the slot: bit 0 of `+0x46C` is set while aiming; yaw `+0x290` (left positive), pitch `+0x294` (down positive), their limits at `+0x418` to `+0x424`.
+  - Watched in the running game at the machine gun, moved with the stick: both angles follow the camera's within 2 degrees, in third and first person.
+  - The camera's look mask (`+0x814`) is 3 there the whole time, paused or not, and 0 again on leaving: on these guns the module ignores it. The iDroid
+    doesn't open there, and a pause stops the updates. Not tested in game yet.
+- Not checked: Windows, and the gun of `exe+0x126C570`. Not done: `exe+0x1273160`, which has a distance (3 to 150) where the guns have a pitch (the
+  mortar?).
 - Offline only: nothing in the module turns the gyro off in FOB missions, which run in this same exe.
 
 ## 2026-12-31: Naughty Dog: gyro stopped after Alt+Tab with the pointer on another monitor
