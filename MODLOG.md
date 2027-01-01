@@ -1,7 +1,1398 @@
 # MODLOG: universal gyro aiming for any game (Gyro4All, formerly GyroUE)
 
-Goal: DualSense gyro turns the real game camera in any single-player game (or multiplayer without anti cheat), without mouse emulation 
+Goal: Controller gyro turns the real game camera in any single-player game (or multiplayer without anti cheat), without mouse emulation 
 or gyro to stick.
+
+## 2026-12-31: Naughty Dog: gyro stopped after Alt+Tab with the pointer on another monitor
+
+- Part I, nightly 652f967 (1.19.0), Steam Controller with wireless receiver, Steam Input on. After returning to the
+  game, the pointer stayed visible over a second window. The log showed `gate=cursor`, `native=ok` and 249 samples/s,
+  but no new writes. Moving the pointer onto the game screen hid it and restored 401 camera turns before the next pause.
+- `GetCursorInfo` reports the desktop cursor. `cursor_over_game` now tests its screen position against the foreground
+  game window's rectangle in both `read_frame` and `apply_on_camera`. A visible cursor still blocks turns if the
+  window cannot be identified.
+- Retested in Part I with the same controller and Steam Input. After Alt+Tab, the pointer stayed visible outside the
+  game window for over 12 s. The log showed `gate=ready` and 898 more writes in free view. Pausing still stopped turns.
+- In a separate run, weapon aim was confirmed on screen and in the log (`CameraControlZoom`, `gyro enabled=1`).
+  With the free camera count steady at 225, writes rose from 220 to 364 while aim updates rose from 153 to 473.
+
+## 2026-12-30: One-frame jumps in a scope: the zoom compensation missing for a frame (all games)
+
+- The Last of Us Part II, sniper scope (7.2 degrees horizontal, gyro x0.078), `MotionTrace=120` at 79 FPS: about 28 single frames in 120 s in which
+  the gyro turned at the unzoomed speed (2.79 degrees per degree of the controller instead of 0.217), up to 5.8 degrees in one frame. Already in
+  GyroLib's raw output, with the frame's usual samples; the five F9 marks came 0.3 to 0.9 s after one. Once in two frames in a row.
+- GyroLib clears the reported FOV after every `gl_update`, so a frame without a report is unscaled. No other FOV was logged at those frames, so
+  the engine module gave none: `displayed_fov` refuses a reading when the angle and the projection disagree or the active camera changes
+  meanwhile. Which of the two it is isn't known. In an ordinary aim (x0.7) the same frame is only 1.5 times too fast.
+- Fix in the core, for every engine: `ZoomHold` (`zoom.hpp`) reports the last FOVs read for up to 100 ms. The `status: zoom:` line counts those frames
+  (`N frames without a reading`).
+- Builds x64 and x86, unit tests pass. In game (The Last of Us Part II, same scope and trace, 79 FPS, DualSense behind a USB
+  adapter, gyro read through SDL): no frame at the unzoomed speed in 120 s, with 41 to 133 frames without a reading per 30 s.
+
+## 2026-12-30: Changing a setting in the panel dropped the learned gyro calibration (all games)
+
+- GyroLib saves `gyrolib.ini` on every change in its panel. `check_settings_file` (`host.cpp`) saw the new write time and loaded the file back;
+  `gl_load_settings` ends in `restore_calibrations`, which sets the bias to the saved manual one, or to zero when there is none. The bias automatic
+  calibration had learned was lost until the controller lay still again. Two 1.19.0 logs (The Last of Us Part II): `(-0.27 0.33 0.46)` and
+  `(0.28 0.03 -0.58)` before `gyrolib.ini changed, reloaded`, `(0.00 0.00 0.00)` after, for about 6 and 3 minutes; about 0.6 deg/s of drift.
+- Fix: `gyrolib_file_is_current` (`src/core/gyrolib_file.hpp`) has GyroLib write its settings to `gyrolib.ini.check`, compares the two files and deletes
+  it. Equal: nothing to load. `gl_save_settings` also moves GyroLib's own saves to the path it is given, so the path is set back.
+- An edit by hand while the game runs is still loaded, and still drops a learned bias (GyroLib's own behaviour).
+- Builds x64 and x86, unit tests pass. Checked with the pinned GyroLib outside a game: learned bias kept after a setting's save, a hand edit loaded.
+  In game (The Last of Us Part II, same controller): `gyrolib.ini` saved from the panel, no reload, bias `(0.25 0.01 -0.57)` before and after.
+
+## 2026-12-29: Fallout 4 (1.10.980.0): new x64 module `creation`
+
+- Creation Engine, x64, Direct3D 11, ASLR, RTTI kept, no anti-cheat. Plan: `games/Fallout4/MODDING_PLAN.md`. The exe doesn't import `winmm.dll`, but
+  `bink2w64.dll`, which it does import, needs it: the proxy loads under that name.
+- Same model as Fallout 3 (engines/gamebryo), other layout: the game adds the look to the `PlayerCharacter`'s angles. All read from the exe with the
+  game closed. Offsets from the exe base:
+  - `PlayerCharacter*` `[exe+0x3039CA0]` (vtable `exe+0x2369AA8`): pitch `+0xC0` (down positive), yaw `+0xC8`, float radians. The add to the pitch is
+    `exe+0xBFD3C0`, with `fPlayerMaxLookUp` and `fPlayerMaxLookDown` (80 degrees). State bits: `+0x130` (life, knocked down) and `+0x134` (sit state, bits
+    18 and 19; gun state, 14 to 17); flags `+0xDFD` and `+0xDFE`.
+  - `PlayerCamera*` `[exe+0x2E639D8]`: current state `+0x28`, states `+0xE0`, a state's number `+0x20` (0 first person, 2 V.A.T.S., 8 third person, 9
+    furniture, 12 dialogue).
+  - First person, seated: the state's own yaw `+0x60` and pitch `+0x64` (`exe+0xF9B8D0`), 90 degrees each way and 40 down.
+  - Third person orbiting the player (byte `+0x128` of the state: standing still with the weapon away, seated): the state's own yaw `+0xC0`, -pi to pi; the
+    pitch is still the player's (`exe+0xFA8F60`).
+  - "Do the controls work now": `exe+0xD55E70`. The module holds the gyro on the same conditions (menu count `+0x1E0` of the interface, Pip-Boy, film,
+    the player's flags). `PlayerControls +0x251` blocks too, except with the scope's menu open; the module takes "sights up" for that.
+  - FOV: `+0x15C` of the object at `[exe+0x3039C68]`, written every frame from the camera's `+0x168` (unzoomed) plus its zoom; horizontal at 16:9.
+- **Module `creation`** (`src/engines/creation/`, x64 build): 23 code patterns, each unique in this exe, and 8 called functions checked by their first
+  bytes; globals from the RIP-relative operands. Another build where they differ: gyro as right stick. Only 1.10.980.0 was checked.
+- No view in V.A.T.S., dialogue, the idle and free cameras, and the animated, mount and bleedout ones. The mount camera (10) needs none: only
+  `MountInteraction` switches to it (`exe+0xCCA6C0`), left from Skyrim's horses, and the game's data has nothing to ride with it.
+- Seated, the add to the pitch also stops the player's own pitch at 40 degrees down (`fSittingMaxLookingDown`, `exe+0x2C9C080`), every frame. So the seated
+  orbit has that limit too; with the 80 of play, the game undid the gyro's writes past it, which can start the stick fallback.
+- Vehicles and special weapons (records of `Fallout4.esm` and the add-ons): nothing to drive. One gun fired from a seat: the vertibird's minigun
+  (`Minigun_Vertibird_Player`), a passenger (`PassengerInteraction`, not the mount camera). Turrets and spotlights are creatures (AI), artillery is a
+  workshop furniture and a script, and the pickable minigun is a normal weapon.
+- **The vertibird's minigun had no gyro.** Boarding sets the first person state's byte `+0x80` (`CameraOverrideStartHandler`, `exe+0xFA4070`), which the
+  module took for "the camera puts the pitch back to level". It means that an animation has the camera; every frame the game then copies the camera's
+  pitch into the player's (`exe+0xFA3ED0`), so a write to the player's pitch is lost there. The player's yaw follows the vertibird, not the look.
+  - The view's angles come from two sums of the game's own, `PlayerControllerXSumChannel` and `PlayerControllerYSumChannel` (vtables `exe+0x236AAB0` and
+    `exe+0x236AAD0`): float `+0x20`, the actor `+0x28`. While the graph variable `pipboyUp` is set, `exe+0xD6E5E0` adds the look's x and
+    `exe+0xD6E6D0` takes away its y, up to `fControllerXMax` and `fControllerYMax` (0.5); else they are 0. The graph gets them plus 0.5 as
+    `fControllerXSum` and `fControllerYSum`: writing those graph variables does nothing, the game sets them again.
+  - The way to them: player `+0x300`, `+8`, `+0x258` (the animation graphs' manager), pointers at `+0x10`, count `+0x20`. `pipboyUp`: `+0x260` instead of
+    `+0x258`, `+0x18`, pointer number 15, an int. That pointer is only 4-byte aligned: `mem::rdp` needs
+    `alignof(uint32_t)` for it, or it reads as 0.
+  - The animation's range, from a recording: 150 degrees of yaw (75 each way), 140 of pitch (50 up to 90 down, 21 down at the middle).
+  - Write test in the running game, seated at the gun: +10 degrees of yaw turned the view 9.93 right, +8 of pitch 7.86 down, and both came back.
+  - The module's new `Mode::Gun` writes the sums. In game with the gyro: it turns the gun, in power armor too (its range there wasn't measured), with no
+    stick fallback. Not checked: the gun in third person.
+- Checked: unit tests (x64 and x86), and the module run against the exe's image without starting the game, with a made-up player and camera (first
+  frame 0.3 s, the pattern search).
+- In game (log of one four-minute session, DualSense over its own HID, not under Steam Input, shown to the game as XInput): every pattern found, the gyro
+  turns first person standing and seated, third person and its orbit; off in menus and while the game holds the controls. Zoom compensation: horizontal
+  FOV 80 to 23.7 with the sights up, gyro x0.250. The unzoomed FOV follows the camera: 80 in first person, 70 in third. Panel (D3D11) drawn. About 160
+  frames a second, every gyro frame paced.
+- Not in that log: V.A.T.S. or dialogue by name (a menu there would read as "menu"), power armor, the workshop.
+- Two sessions with `bFull Screen=1` (exclusive fullscreen, 3840x2160) froze after Alt+Tab; the log stops within seconds of losing the focus, with no
+  error. With `bFull Screen=0` and `bBorderless=1` (`Fallout4Prefs.ini`), several switches in one session went well. Whether it also freezes without
+  Gyro4All isn't known. While another window is in front the game only waits (`bAlwaysActive=0`, `exe+0xBA985F`).
+- Frame rate from the log's `present` count, 165 Hz screen: 162 fps in exclusive fullscreen; about 55 in a borderless session with the driver's limit at
+  60, and the camera stuttered with the stick too, so it isn't the gyro. The module took 0.15 ms a frame.
+  - Back in exclusive fullscreen without the limit (PresentMon, 200 s, menus and loading included): 164.8 fps in steady play, median frame 6.07 ms, 99th
+    percentile 7 to 8, 99.5% of the frames shown for one refresh (hardware independent flip). Heavier stretches 136 to 156 fps. Every gyro frame paced.
+  - Both settings changed at once and the borderless session's frame times weren't captured, so which of the two made it stutter isn't known.
+- The turn's direction is right on both axes, seated in first person and in the third person orbit too: the signs read from the code hold.
+
+## 2026-12-29: Fallout: New Vegas (Epic, 1.4.0.1338): Fallout 3's module covers it
+
+- x86, Direct3D 9, RTTI kept, no protection, no ASLR. Plan: `games/FalloutNewVegas/MODDING_PLAN.md`.
+- The look code is Fallout 3's (1.7.0.4), built by the same compiler. Five of the ten patterns match unchanged (player, interface, camera mode,
+  orbit camera, unzoomed FOV); the other five differ only in the player's field offsets. All are unique in this exe.
+- `PlayerCharacter*` at `[exe+0xD812A0]` (vtable `exe+0xBD0708`): pitch `+0x24`, yaw `+0x2C`, seated yaw `+0x6E4`, sit state `+0x1AC`, life state
+  `+0x108`, cell `+0x40`, world FOV `+0x670`, look disabled `+0x798` to `+0x79B`. Interface manager `[exe+0xD7E01C]`, camera mode `[exe+0xD33BC0]`,
+  orbit flags `exe+0xD6C6FF` and `exe+0xD6C798`, `fDefaultWorldFOV` `exe+0xD3CAB8`.
+- Look update `exe+0x4C3EB0`, add to the yaw `exe+0x48A9D0`, to the pitch `exe+0x48AA00`: same limits as Fallout 3 (89 degrees, 90 seated,
+  `fSittingMaxLookingDown` 40).
+- The look update also drops its input while bit 1 of the player's byte `+0x680` is set (controls disabled by a script). The module now
+  holds the gyro then. It reads the field's offset from the code (`8A 87 ?? ?? 00 00 24 02 88 44 24`, `exe+0x4C4C74`). In Fallout 3 the pattern
+  wasn't checked (the exe was no longer at hand); without a match the module works as before.
+- **Module:** `gamebryo_look.hpp` has one `Layout` per game (fields and their patterns). The exe's own code picks it: the sit state's function (vtable
+  `+0x214`, `mov eax,[ecx+field]`), not the exe's name.
+- Steam's and GOG's 1.4.0.525 is an older build from another compiler: not checked. No match there means gyro as right stick.
+- The game's folder ships `msvcp140.dll` 14.34 (GyroLib needs 14.40): rename it, as in Fallout 3.
+- Checked: unit tests (x86 and x64), and the module run against the exe's image without starting the game, with a made-up player (first frame
+  38 ms). An exe without ASLR isn't relocated by `LoadLibraryEx`: the test program has to apply `.reloc` itself.
+- In game (log, DualSense behind a wireless adapter that shows it as a USB one, not under Steam Input): the gyro turns the player standing and
+  seated, and goes off in menus, the orbit camera and while the game disables the look. Zoom compensation follows the aim: vertical FOV 59.8 to 26.6, gyro
+  x0.411 (the ratio of the half-angle tangents), back to x1.000 after.
+- Panel (D3D9): it opened but wasn't drawn; no `panel: captured D3D9 device` in the log. Read in the running game: slot 16 of d3d9.dll's
+  `IDirect3D9` vtable held `apphelp.dll`'s function, not our hook, as in Fallout 3 (below). `AcLayers.dll` was loaded with no compatibility mode set for
+  the exe, so Windows applies it by itself. **Fix, back in the code:** `com::repatch_restored_slot` puts the hook back after each
+  `Direct3DCreate9` when the slot holds its saved original (unit-tested). In game with it: device captured, panel loaded and its D3D9 renderer ready, no
+  crash in over five minutes. The one Fallout 3 start with it crashed, cause unknown.
+- Frame pacing (PresentMon, 12 s of play): 111.7 fps on average, but frames of about 10, 0.8 and 20 ms in turn, GPU 2.2 ms a frame: Fallout 3's
+  pattern. The game presented with sync interval 0 although `iPresentInterval=1` in both INI files; why isn't known. The gyro's turn follows real time, so
+  each frame's turn is as uneven as the frames.
+- In that session the pad gave 294 to 489 readings/s (497 is normal for the adapter), GyroLib latched its burst delivery and `SensorPacer` paced almost no
+  frame for the first six minutes; after a focus change it paced them all.
+- Second session, capped at 60 fps: 600 frames every 10 s, 463 to 498 readings/s, every frame paced (0 left to GyroLib's burst delivery).
+- Nothing else to turn: `FalloutNV.esm` has no vehicle, mount or manned gun. Turrets are creatures (AI), the Fort's and Hoover Dam's howitzers are
+  scripted (activate and a message box), vertibirds are scripted encounters. The add-ons' files weren't in this install: not checked.
+- Settings folder of the Epic copy: `Documents\My Games\FalloutNV_Epic`, not `FalloutNV`.
+
+## 2026-12-29: Fallout 3 GOTY (Epic, 1.7.0.4): camera located by reading the exe
+
+- Gamebryo, x86, Direct3D 9, RTTI kept, no protection. Plan: `games/Fallout3/MODDING_PLAN.md`.
+- One full copy of the game per language, all five with the same `Fallout3.exe`.
+- Followed from `fMouseSensitivity:Controls` (setting value `exe+0xD14228`) to its readers. `PlayerCharacter*` at `[exe+0xE3C674]` (vtable
+  `exe+0xB93958`): pitch `+0x20` (limited to 89 degrees), yaw `+0x28`, extra yaw while seated `+0x640`, float radians.
+- Look update `exe+0x4CE780`; functions that add to the yaw `exe+0x49AB50` and to the pitch `exe+0x49AB80`, with the game's limits.
+- Camera mode `[exe+0xD13E28]`: 0 play, 1 to 3 VATS, 4 not identified. Look disabled: bytes `+0x6E4` to `+0x6E7` of the player.
+- FOV: the player's `+0x5D0` (world) and `+0x5D4` (first-person arms), degrees, horizontal at 4:3 (wider screens keep the height). The game brings
+  the world one back to `fDefaultWorldFOV:Display` (`exe+0xDFF450`, 75) after aiming.
+- **Write test in game:** 10 degrees added to the yaw and 5 to the pitch stayed, and the drawn camera (`SceneGraph +0xAC`, world rotation `+0x68`)
+  turned by the same, 3 to 13 ms later. Standing only; not tested aiming, in third person, seated, in VATS or in menus.
+- **Dead end:** `SceneGraph` (`[exe+0xE3C70C]`) `+0xBC` for the zoom. It is set for each part of the picture: it read 55 in play, the arms' FOV.
+- The game's DirectInput key state: `[exe+0xE3E1D0] +0x18F8`, 256 bytes by scan code.
+- The game closes at start when `sD3DDevice` in `FalloutPrefs.ini` isn't the current graphics card's name.
+- Menus: the interface manager `[exe+0xE39CA4]`: byte 0 = created, int `+0xC` = 1 in play, anything else in a menu. It is what the script function
+  `MenuMode` without a number reads (`exe+0x4FB8B0`).
+- Seated: sit state int `+0x19C` (0 standing, 4 seated, the rest in between). Looking down stops at `fSittingMaxLookingDown` (40 degrees) then.
+- Orbit (vanity) camera: either byte `exe+0xE287E6` or `exe+0xE28872`; the look goes to its own angles, not to the player.
+- **Module `gamebryo`** (`src/engines/gamebryo/`, x86 build): writes the player's angles from the message pump, with the game's limits. It finds
+  everything by code patterns on the first gyro frame (43 ms), each unique in this exe. Another build of the exe: gyro as right stick.
+- The game's folder ships `msvcp140.dll` 14.31 (32-bit). GyroLib needs 14.40, so the runtime check (`deps.cpp`) turns the gyro off until that file is
+  renamed and the system's copy is used.
+- Panel (D3D9), first start: `System32 d3d9.dll's device creation hooked`, then no `panel: captured D3D9 device`, so no panel. Cause, reproduced
+  in a small program: Windows' compatibility engine (`apphelp.dll`) writes its own `CreateDevice` into slot 16 of d3d9.dll's `IDirect3D9` vtable at
+  every `Direct3DCreate9`. Our hook from the throwaway object was overwritten at the game's own call, and `com::patch_slot` patches a slot once.
+  Seen with the exe in a Windows 7 compatibility mode (`WIN7RTM`), and without one only in the program's first run, as in Borderlands 2's
+  first start (2026-12-25). **Tried and taken out:** writing the hook again when the slot holds its saved original. In game (`AcLayers.dll` loaded:
+  compatibility mode on) the device was captured and the panel loaded, and the game closed in the same second: 0xc0000005 at `exe+0x7F6F74`, on
+  one of its own threads, reading a bad pointer (0x10001) at `[object+0xC]`; no Gyro4All frame on that stack. One start only: whether the panel
+  caused it is not known. The fix is back in the code since New Vegas (above).
+- Checked: unit tests (x86 and x64), and the module run against the exe's image loaded without starting it, with a made-up player.
+- In game (log, DualSense not under Steam Input, no Windows compatibility mode): the panel opens with F10, the gyro turns the camera in first
+  and third person and seated, and it goes off in menus (Pip-Boy too), V.A.T.S., the orbit camera and while the game disables the look. The module's
+  and core's frame: 135 us on average. Zoom compensation follows the aim: the player's world FOV
+  goes from 75 to 55, and the gyro to x0.678 (the ratio of the half-angle tangents), back to x1.000 after. Scoped
+  weapons work in game too (sight FOV 35 for the scoped .44, 25 for the sniper rifles, in `Fallout3.esm`); the log's samples, one every 30 s, hold
+  no value under 55 yet.
+- Frame pacing of the game with `iPresentInterval=0` (PresentMon, 10 s of play): 107.9 fps on average, but frames of about 1.5, 10 and 20 ms in turn,
+  GPU 0.6 ms a frame, main thread at 15 to 22% of a core: the game waits in steps of about 10 ms. Which wait it is: not found. With `iPresentInterval=1` and a 60 fps cap in the
+  driver: 600 frames every 10 s, even.
+
+## 2026-12-29: Mass Effect: Andromeda: fast horizontal turns stumbled with the weapon out
+
+- **Symptom:** with a weapon out (`PlayerCombatCameraMode`), a fast turn led, braked and caught up. Not in exploration (weapon away).
+- **Measured** (known yaw steps of 6, 15 and 30 degrees added to the gyro's total): the turn shows late. An update made while
+  tick n is the newest shows as tick n + 1 in exploration, n + 2 walking with the weapon out and mostly n + 3 while turning on the spot, with
+  ticks that show no turn and others that show two updates' at once. The view lead of 1.19.0
+  assumed n + 1 everywhere, so the frame turned at once, went back by nearly the whole step (29 of 30 degrees) and came again.
+  A 180 degree sweep in 0.2 s lacked up to 31 degrees walking and 68 standing.
+- Likely reason: the pair is relative to the character, whose body turns with the camera, and the body moves a tick or two later.
+- **Dead end:** a wrong tick number in the lead. In exploration the residual is 0.1 degrees at most, up to 1276 degrees/s.
+- **Where a tick's own view is:** the InputController's `CinebotCamera` (`+0x28`), rows right, up, back at `+0x10`. It holds the newest tick's
+  result until the update that follows.
+- **Fix** (`mea_view_lead.hpp`, `ViewLead::seen`): each tick's own turn is compared with the updates' turns (gyro plus stick) to find which
+  one it shows, 0 to 2 ticks late, only in the modes with a `pivot_height`. The lead is then counted from that update.
+- Status line: `the body up to N ticks late`.
+- **First version in game:** walking, 0.0 degrees lacking at every step and 1.8 at most in the sweeps (29 and 32 before). On the spot, up
+  to 9 degrees lacking for 0.2 s when a turn sped up. A delay that grows from 1 tick to 2 little by little reproduces it: a wrong delay
+  is picked on the way, and since each tick was only compared with the one before, it stayed as long as the turn sped up.
+- **Second version:** the turn no delay explains is carried to the next ticks (80 % per tick), and another delay must fit better by 0.3
+  degrees. On recorded turns with the weapon out: 95th percentile of the error 11.6 to about 3 degrees, part of it recording noise.
+  Unit tests pass (x64 and x86).
+- **Second version in game** (gyro always on, 107 fps, weapon out and aiming, 50 s of free turns up to 350 degrees/s): how far the view is
+  from the gyro, 95th percentile, 1.19.0 against now: 15.7 and 0.6 degrees at 50 to 100 degrees/s, 20.4 and 0.8 at 100 to 200, 32.1 and
+  0.8 at 200 to 350. Not measured above 350 with this version (41.4 before).
+- One jump left in those 50 s: the view stood still for one tick in the middle of a turn (9 degrees behind) and caught up in the next.
+  **Dead end:** allowing a delay of 3 ticks. On the recorded turns it is picked wrongly and makes more jumps (2 to 26 ticks over 6 degrees;
+  4 with a penalty of 4 degrees).
+- **Two faults of the second version:**
+  - The delay was applied to the pitch too. The body only takes the yaw: the pitch shows as tick n + 1 in every mode (view and gyro agreed
+    within 0.01 degrees in 1.19.0, up to 5 degrees off with the second version). It shows most when aiming in circles.
+  - The character shook while walking and turning. The view goes round the point the camera follows, and that point was held from one update
+    to the next (30 Hz) while the frame's view is between two ticks. At 4 m/s and 40 degrees of lead that is up to 9 cm. The fault was there
+    before, but the lead with a weapon out is two to three times larger now. The followed point (`TrackableController +0x200`) belongs to the
+    same tick as the `CinebotCamera`'s view (0.1 cm misfit walking, about 10 cm with the tick before or after).
+- **Third version:** only the yaw is matched and late (`TickView::yaw`), and the pivot is kept per tick and taken between the frame's two ticks
+  (`ViewLead::pivot`). Unit tests pass (x64 and x86).
+- **Third version in game** (gyro always on, 158 fps, `PlayerCombatCameraMode`, 50 s walking and standing, up to about 600 degrees/s): the
+  character's shake on screen at 95 % of the frames is 0.3 to 0.8 cm in fast turns (3.5 before the fixes, 5.3 with the first version). Pitch within
+  0.08 degrees of the gyro. Yaw: 0.00 at the median, 2.6 degrees at the 95th percentile.
+- **Left:** 5 stretches of 60 to 220 ms with the yaw 7 to 9 degrees off, mostly as the gyro turns back the other way: the body changes its
+  delay there little by little, by parts of a tick. Aiming (`PlayerAimCameraMode`, turning with Steam
+  Input's mouse): yaw within 0.5 and pitch within 0.02 degrees; the sniper scope's within 0.4 and 0.8.
+- **The game's own loss, not corrected:** standing completely still with the weapon out, the turn of the first tick after rest is undone two
+  ticks later (pair -6, 0, +6, 0; the view ends where it was). A step in one tick is lost whole; a turn that starts slowly loses little.
+- **Steam Input's mouse isn't a second cause.** The log this comes from has GyroLib's gyro off (`gyro.activation=6`) and Steam Input's mouse on
+  Convert movement (`input.steam_mouse=2`), which has no sensor pacing or smoothing of ours. Measured with those settings and the third version
+  (150 fps, up to 464 motions per second over 10 s): the turn arrives every 6.1 ms at the median, once per frame, not in 30 Hz lumps. The
+  view is within 0.5 degrees of it in turns of 60 to 270 degrees/s (up to 7.4 in slower ones, cause not looked at), and its frames are as even as with GyroLib's gyro (0.24 degrees off a smooth curve at the 95th
+  percentile; 0.31 with the gyro). Not measured: a controller that sends fewer motions per second, at 120 fps.
+
+## 2026-12-28: Shadow of the Tomb Raider (GOG) closes at start with GOG Galaxy's overlay: endless loop between two hooks
+
+- Only with the overlay and Gyro4All together (DX12, exclusive fullscreen). The game's log ends at `[NxDXGI] Creating exclusive fullscreen
+  swapchain with refresh rate 165`; without the overlay `[SwapChain] Successfully created.` follows 0.37 s later.
+- **Gyro4All.log of the failing start** (1.18.0): before the game's own swapchain, a D3D11 one and a D3D12 one on two other windows, most
+  likely the overlay's, made to find dxgi's functions. For the D3D11 one we patch dxgi's shared swapchain vtable (slots 8, 13, 22, 38, 39).
+  At the next creation only `2 swapchain hook(s) set aside`, not 5: three slots no longer held our hook, so another module had written over them.
+- **Cause** (`com.hpp`, `original_of`): for an object with a private vtable (the game's DX12 swapchain) it returned what the shared slot holds
+  now unless that was our hook. The other hook, written over ours, has ours as its original: `hk_resize` -> theirs -> `hk_resize` -> ... until
+  the stack overflows. In the first `ResizeBuffers`, before the first Present, nothing is logged, as in this log (no `overlay: render worker
+  thread`, no `DX12 panel ready`).
+- **Fix**: a shared slot we patched always gives its saved original. Shared slots we never patched keep running the other hooker's hook.
+- Regression test `test_private_vtable_foreign_hook`: fails before the fix, passes after; x64 and x86 unit tests pass.
+- **Confirmed by reading the overlay's modules** (GOG Galaxy `redists/overlay/injected`, `proxydx11_x64` and `proxydx12_x64`): they only write
+  vtable slots, no code patches. Each makes a throwaway swapchain and saves what the slot holds as its original. `proxydx11` writes 8, 13 and
+  22 in dxgi's shared vtable: the three missing hooks. `proxydx12` writes 8, 13, 22 and 39 in the vtable of its own D3D12 swapchain, which is
+  our private copy, the one the game's swapchain gets too. Both also write the factory's slot 15.
+- So before the fix: game -> `proxydx12` -> ours -> `proxydx11` (shared slot) -> ours -> `proxydx11` -> ... With it: game -> `proxydx12` -> ours ->
+  dxgi. The overlay's DX12 hooks still run for the game's swapchain; only its D3D11 ones are skipped.
+- **Not tested in game.** No crash dump: the exception code is unknown (`0xc00000fd` expected, but the same kind of loop was reported as an
+  access violation in RE4, 2026-11-04). A build with the fix logs `Gyro4All 1.19.0` or later; 1.18.0 doesn't have it.
+
+## 2026-12-28: Death Stranding Director's Cut: *Aiming* view
+
+- **Source** (issue report on `ds.exe`, Steam build 13300582; checked statically in the Epic `DeathStranding.exe`): the script function
+  `DsIsPlayerAimingWeapon` (Epic `exe+0x2ee1340`, bound to that name at `exe+0x2eac2d8`; its test at `exe+0x2ee13d5`, Steam `ds.exe+0x2EDE675`).
+  It calls `exe+0x28419e0` = the local player (the list `exe+0x7bc92f8`, id 0: the one `camera_mode` finds) `+ 0x2b0`, its status flags.
+- It returns true when `player+0x3c0` (u32) isn't `0x1fffff` (global `exe+0x4af30d0`), or when bit `0x10` of `player+0x2b0` is set and the
+  item type `player+0x3f8` (u8) isn't 12, 41 or 58. What `player+0x3c0` identifies isn't known.
+- **Module** (`decima_engine.cpp`, `find_aim`, `player_aiming`): view 2 *Aiming*, child of the default one, while the bit is set (the item
+  types the function leaves out included). The pattern matches once; `0x2b0` is read from the function it calls, whose player list must be
+  the camera's. Not found: no such view, the rest unchanged. `base_view_id` 1: sensitivity profiles and manual zoom work while aiming.
+- Not in Death Stranding 2 or the Horizon games.
+- Log: every change of the bit, the item type and `player+0x3c0`, to learn what the last one is and whether the bit stays on in menus,
+  cutscenes and vehicles.
+- Unit tests pass. **Works in game** (Epic). Controller, connection and Steam Input state not recorded.
+- Open (no log of the test to read): what `player+0x3c0` is, and the bit in menus, cutscenes and vehicles.
+
+## 2026-12-27: Log of the camera writes a game undoes (all engines, Red Dead Redemption 2 in detail)
+
+- The line `stick fallback: the game undid the gyro's camera writes 8 frames in a row` didn't tell which camera it was, so neither how to turn
+  the gyro off there nor what to write instead. RDR2 (1.14.0 log): three fallbacks of 10 to 23 s in ten minutes, two of them outside the
+  aim, binoculars and first-person cameras, none with a known cause.
+- **Core** (`stick_fallback.cpp`): the 8 writes (before, written, found, the game's own turn), how far the yaw moved by itself, the scene, and at
+  the end whether the camera followed the right stick (|correlation| of the model's speed with the camera's, best of the lags 0 to 10 frames,
+  from 120 frames of deflection). First 8 starts of a session. `Engine::write_judged` gives an engine every verdict.
+- The correlation counts every usable frame, not the learner's: that one leaves out an axis "stopped at a limit", which is every frame of a
+  camera that never turns.
+- **RDR2** (`rdr2_diag.cpp`, `state_diff.hpp`), reads only: camera class and switches; yaw in the front `cam+0x7b0`, the frame `cam+0x30` and the
+  rendered view `exe+0x3ec0a60` before, right after and one update after each write; the director's requests (`+0xD90..+0xDA9`, their flags
+  polled every ms: the update takes them) and `cam+0x860..0x8a8`, `+0x828/+0x82c`; copies of the camera (0x1000 bytes) and the director (0xE00)
+  while writes last (every 500 ms), while undone (4, every 250 ms) and afterwards, compared for fields steady in each state and different
+  between them; fields that hold the view's direction or heading.
+- `WriteWatch=on`: `cam+7b0` (or `cam+30` for a camera without a front) watched for 3 s at the start, at most 4 times a session. The normal update
+  stores the front at `exe+0x45bcae`; another writer is what undoes it. `cam` is also a name for `WriteWatch=`.
+- Also logged: a camera whose front keeps the gyro's turn (10 degrees or more in a second) while the rendered view turns under a fifth of it.
+- Main suspect, not checked yet: a script's request to the director (`SET_GAMEPLAY_CAM_RELATIVE_HEADING` and the like).
+- RDR2 has no `PauseConditions=`: a class or flag found this way goes into `rage_engine.cpp`.
+- Unit tests for the core part and the comparison; `rdr2_diag.cpp` run against a simulated camera and director in memory. **Not tested in game.**
+- Next: the same for Unreal, with property names (`PauseConditions=` / `ActiveWhen=` candidates).
+
+## 2026-12-26: Calls into Steam Input after the game shut Steam down (Cyberpunk 2077 crash on closing)
+
+- `SteamAPI_Shutdown` (disassembled in a `steam_api64.dll` with `SteamAPI_SteamInput_v006`/`v007`) sets the HSteamUser to 0 and frees
+  steamclient's DLL. The flat functions (`SteamAPI_ISteamInput_GetConnectedControllers`: `mov rax,[rcx]; jmp [rax+30h]`) then read the vtable
+  of an interface that is gone. The game's window still pumps messages at that point, so Gyro4All's frames still run.
+- GyroLib's reader asks for the user and the interface again at each poll. Gyro4All's own `legacy_steam::g_input` (`new_steam_frame`, the old
+  Steamworks reader) was kept from the start. Its `__try` hides the access violation in most games, but Cyberpunk 2077's vectored
+  handler sees it first and takes it as a crash.
+- Fix (`host.cpp`): `SteamAPI_GetHSteamUser` is checked right before each of those calls (`steam_up`), and the interface is dropped once it is 0.
+  Log: `gyro: the game shut Steam down: its Steam Input is no longer read`.
+- Only copies that load `steam_api64.dll` are affected: the GOG one doesn't, and closes normally.
+- Likely but not proven: the slow mouse while the process hangs, from the game's own low-level mouse hook (`WH_MOUSE_LL`), whose thread
+  no longer answers during the crash report.
+- **In game, GTA IV** (x86, `SteamInput001`, logs of two sessions): before, `access violation in the game's steam_api.dll; reader off` 1.3 s
+  after the game closed its controllers on exit; now the new line instead, no access violation, and the process ends.
+- **Not tested in game:** the accessor route (`SteamAPI_SteamInput_v00N`) and Cyberpunk 2077 on Steam.
+
+## 2026-12-26: Resident Evil 7: the gyro turned the view with the inventory open
+
+- Cause: the inventory doesn't pause RE7 (`PlayerCamera.IsPause` stays 0) and the camera stays `MaximumOperatable`, so the model saw free look.
+- Fix (`re7_camera.cpp`, RE7 only): the frame counts as paused while `app.MenuManager` has a menu on `_MenuStack` (+0x40, `Stack`1._size`
+  +0x8), or `_CameraOperatableFlag` (+0x160, `app.MultiBoolFlag`) has entries in `_FalseIds` (+0x0, `Dictionary`2` `_count` +0x10 minus
+  `_freeCount` +0x18). The slot of `app.MenuManager` is looked for once a second until it exists. TDB 70's method pointers are empty in the
+  exe on disk, so what the game's `isOpenInventoryMenu` reads wasn't checked.
+- Log: `re: camera MaximumOperatable (type 0) (menus 1, camera blocks 1)`; the status line shows the same counts.
+- The others need no change, by their logs: RE2 `InventoryCameraController`, RE4 `InventoryCameraController` and pause bits, Requiem pause bits
+  0x2 and 0x20. RE3 shares RE2's model; Village uses the partial pause (entry of 2026-10-17).
+- **Verified in game** (log of a session): `app.MenuManager` slot `re7.exe+0x8FB16E0`; with a menu open 1 to 4 menus on the stack, camera blocks
+  1 or 0 depending on the menu; both 0 again on closing (the stack about 70 ms before the camera flag), and the gyro back on at once. A load
+  leaves 3 menus on the stack for 1 to 2 s after the player appears, so the gyro starts when they go.
+
+## 2026-12-26: RE Engine: zoom compensation in Resident Evil 2, 3, 7, Village, Pragmata, Monster Hunter Wilds and Onimusha
+
+- These models reported no FOV, so *Adapt to Zoom* did nothing in them. Class and field names from the type dumps of the camera work
+  (2026-10-15 to 11-10); the native FOV offset (`via.Camera` +0x38, vertical) is the same in REFramework's headers of TDB 70, 71, 81 and 83.
+- **RE7, RE8** (`app.PlayerCamera`): `Camera` (`via.Camera`; +0xa8 in RE7, +0x208 in RE8). Unzoomed: the FOV that stands still for 250 ms
+  in free look with `IsGunAim` / `<isGunAim>` off. The status line also shows `<CameraFov>` (+0x40), the game's own copy.
+- **RE2, RE3:** `CameraSystem.<Camera>` (+0x70 in RE2; RE3's by name, not seen in a dump). `PlayerCameraController.<NowKindType>` may tell an
+  aim (REFramework's note: 3 with a weapon up), its other values are unknown: not used.
+- **Pragmata:** the controller's `_Camera` (+0x40, from `CameraControllerRoot`). The status line also shows its `FieldOfView` (+0x1a4).
+- **MH Wilds, Onimusha:** the controller's `CurrentParam` (+0x28, `ace.cCameraParam`) `.FOV` (+0x4c). MH Wilds has the unzoomed one too, for its
+  own stick: `_Operator` (+0x1c0) -> `_Calculator` (+0x50) -> `_BaseFov` (+0x1c); used once the camera has stood still at it.
+- **Unzoomed FOV without an aiming flag** (RE2, RE3, Pragmata, Onimusha): the one held the longest, with the class Unreal already used for
+  `LockedFOV` games, moved to the core (`core/unzoomed_fov.hpp`, `fov::UnzoomedFov`). A view wider than the reference counts as unzoomed.
+- RE4's and RE7's "stands still" rule is now shared (`re_zoom.hpp`). `ZoomReferenceFOV` still overrides every reference.
+- **In game, RE7** (DualSense, no Steam Input, log of a session): 90.0 not aiming, 72.4 aiming with `IsGunAim` set, gyro x0.731; `<CameraFov>` is
+  equal to the camera's. After a load the FOV is 80 or 81 for 1 to 3 s, taken as the reference until it goes to 90; no effect on the gyro.
+- `via.Camera`'s FOV may be horizontal (`VerticalEnable` +0x40 off, aspect +0x44): `camera_fov` then converts it. The ratio, so the gyro's
+  scale, is the same either way; it matters for `ZoomReferenceFOV`. RE7's is horizontal, confirmed in game: `CameraFov` 90.0 with `fov=`
+  58.7, 80.0 with 50.5 (16:9).
+- **Not tested in game:** the other six. Each logs its fields at start (`re: FOV: ...`) and `fov=now/unzoomed` in the status line; an
+  offset of -1 means the game has no such field, and then the option isn't offered.
+
+## 2026-12-26: Resident Evil 4 remake: slow turns in a telescopic scope moved in jumps
+
+- **Symptom:** in a telescopic scope a slow, steady gyro turn moved the view in small jumps; an aim without a scope was smooth.
+- **Measured** (DualSense, no Steam Input, about 135 FPS; world matrices, `via.Transform` +0x80): the main camera and the body turned on
+  every frame, evenly (jitter 9-10 % of a step). The gun, which carries the scope's camera, was updated on 32-58 % of the frames: held
+  until the camera was about 0.2 degrees away, a jump, exactly 10 frames of following, held again. With the stick: 93-100 %.
+- **Cause:** `PlayerBehaviorTreeAction_MFSM_Wheel.updateWeaponPosition` (`exe+0x39c6320`). In a scope the gun is detached from the hands
+  (its parent transform is cleared) and put at a cached place, so that the idle animation doesn't shake the view. The place is
+  refreshed for `_ScopeActiveFrameThreshold` (10) frames when the hands' squared move passes `_ScopeMoveThreshold` (1e-6, 1 mm), the
+  squared stick input or `getGyroMagnitude` (the game's own gyro) reaches `_ScopeInputThreshold` (1e-4), or the aim assist acts. The
+  gyro writes `_Yaw`/`_Pitch`, which is none of these, so only the 1 mm counted.
+- **Fix** (`re4_camera.cpp`): `_ScopeInputThreshold` is 0 on the frames when the gyro turns in a scope, so the gun follows as with the
+  stick; its own value again after the first frame without a turn.
+- Static fields in TDB 71 (`static_fields`, `re_tdb.cpp`): the exe's `.data` has a 0x38-byte record per type: REType slot, type index
+  (+0x08), vtables (+0x18, +0x20), static fields (+0x28), their size (+0x30). One match for this type; block at `exe+0xd68fd28`.
+- **Dead ends:** Gyro4All's sensor pacing (even turns in a simulation down to 0.1 degrees/s), GyroLib's filters (all at 0),
+  `ScopeController._NullOffSetDamping` (a near-constant local offset), `updatePlayerYawPitchFollow` (jogging only), `_IsInputControl`
+  (read by the reticle, lights and AI, not by the gun), `WeaponHoldStanceAdjusterUnit._ControlRadThreshold` (the arms' pose).
+- **In game:** the threshold is found (`re4.exe+0xD68FD2C`) and slow turns through a scope no longer jump.
+
+## 2026-12-26: Resident Evil 4 remake: zoom compensation, telescopic scopes included
+
+- `re4_camera.cpp` reported no FOV, so *Adapt to Zoom* did nothing, yet the RE Engine module offered it for every game. It is now
+  offered only where the camera model reports the FOV (`Camera::reports_fov`: RE4, RE Requiem), once the model is found.
+- **Aiming:** `MainCameraController._Camera` (`via.Camera`, FOV at +0x38, horizontal: see the correction below). 68.03 on foot; `_FOV` (+0xB0) is equal.
+- **Scope:** drawn by a second camera into a texture. `ScopeController.updateFov` (`exe+0x2064f90`) writes
+  `_FOVMin + (_FOVMax - _FOVMin) * (1 - _ZoomRate)` to `_CameraRef` (+0xC0) +0x38. Weapon 4202: 25 to 41 degrees. The main camera's
+  FOV says nothing about that zoom.
+- **Path to the scope:** `MainCameraController._TargetContext` -> `CharacterContext._HeadUpdater` (a `PlayerHeadUpdater`) ->
+  `<Equipment>` -> `Equipment.WeaponList` (`Dictionary<WeaponID, Arms>`: entries array at +0x18, count at +0x20, 24-byte entries: hash,
+  next, key, value) at `_EquipWeaponID` -> `Gun.<ScopeController>`. Used while `PlayerCameraController._IsViaScope` and
+  `ScopeController._IsActive` are both set.
+- **Unzoomed FOV:** the main camera's in the states Normal and BattleNormal (`_CurrentStateParam.State` 0 and 1) once it has stood
+  still for 250 ms. Not Jog (2): it widens the view to 75.6 degrees, which made the next aim slower (x0.47 instead of x0.54); wider
+  than the reference now counts as unzoomed. `CameraControllerRoot._DefaultCameraParam` is no use: 40 degrees whatever the view.
+- The game slows its own stick in a scope (`getScopeSpeedCoefficient`, a table by weapon and `_CurrentZoomIndex`); the gyro writes
+  `_Yaw`/`_Pitch` after that, so it never got it. The weapon sway (`WeaponHandShakeParam`, `updateHandShake`) is the game's own and is
+  not changed.
+- **Correction 1:** the main camera's FOV is horizontal (`VerticalEnable` +0x40 off, aspect 1.778: 68.0 is 41.6 vertical); the active scope
+  camera's picture is square (aspect 1.0: 41 both ways). They were compared unconverted: too slow in a scope (x0.55, x0.33). An inactive scope
+  camera reads 90 degrees and aspect 1.778.
+- **Correction 2:** converted, the scope came out too fast (x0.985 at zoom 1, 41 degrees; x0.584 at zoom 2, 25 degrees), because the lens (1.04
+  screen heights across) bends the picture: r = m rho (1 - k rho^2), rho = tan(angle) / tan(FOV / 2), in lens radii. Fitted to 17 points marked by
+  hand in five captures (a far tower and a pole; one without aiming, two per zoom) with the camera poses read from memory (`via.GameObject` +0x20,
+  matrix +0x80): m 1.34 +- 0.05, k 0.19, 2.5 px of 2160 left over. At the crosshair the scope enlarges 1.39 times more than a picture filling
+  the screen's height (`kScopeLens`): x0.71 at zoom 1, x0.42 at zoom 2. An aim with the pistol is x0.65.
+- Only weapon 4202's scope was measured; another scope's lens may differ. SIFT matching doesn't work here (it locks onto the lens's fixed noise).
+- **In game, before the correction** (DualSense, no Steam Input, log of a session): states 8 and 10 with the scope's camera at 41, 40 and 30 degrees against
+  68, gyro x0.554, x0.539 and x0.397; an aim without a scope (state 6) at 47.5 degrees, x0.652. Jogging keeps 68 and x1.000.
+- **In game, after both corrections** (log of a session): the scope at 40 degrees counts as 29.3 against 41.6, gyro x0.690.
+
+## 2026-12-25: Witchfire (UE 4.27 fork): zoom compensation stayed at x1.000
+
+- Log in play: `field of view 88.5, unzoomed 88.5 (vertical degrees), gyro x1.000` in every status line: 120 horizontal, the
+  cached `CameraCachePrivate.POV.FOV` and `DefaultFOV`, neither of which is what the game draws.
+- The game draws `LockedFOV` (`+0x244`), found by reading the running game: `GetFOVAngle` (vtable slot 218, `exe+0x3a59dc0`)
+  returns it when above 0, and `DimensionPlayerCameraManager`'s `UpdateCamera` (slot 210, `exe+0x1a207a0`) writes the hip-fire
+  or aiming FOV there every frame (-1 = none, e.g. the menu camera).
+- `ue::camera_fov` missed it: this engine has two reflected floats of its own (`CustomFOV` `+0x23c`, `LoweringModifier`
+  `+0x240`) between `DefaultFOV` (`+0x238`) and `DefaultOrthoWidth` (`+0x248`), and the gap had to be exactly one float. Now it
+  is the float right before `DefaultOrthoWidth`, unless a reflected property starts there. Same offset as before in stock UE.
+- The reference was wrong too: `DefaultFOV` is 120 whatever the option, the option is
+  `DimensionPlayerControllerBase.HipfireFOV` (`+0x71c`, 90 here), which `UpdateCamera` starts from. With `LockedFOV` alone the
+  hip-fire scale would be x0.577. New view key `ZoomReference=<object path>.<property>` (Unreal), used by the new profile
+  `Witchfire-Win64-Shipping.ini`: `ZoomReference=PC.HipfireFOV`.
+- Automatic reference, for the Unreal games without a profile: once a game has set `LockedFOV`, the reference is learnt from
+  play (`UnzoomedFov`, `ue_unzoomed_fov.hpp`) instead of `DefaultFOV`: the FOV on screen held the longest, counted only while
+  not paused, without a cursor and with the camera on the pawn. FOVs held under 300 ms are transitions. The first one is taken
+  after 1 s; another replaces it once held 3 times as long (and 9 s). Old time halves every 120 s of play, so a FOV
+  changed without a menu is learnt again in about 4 minutes. After a menu (paused or a cursor on screen) it is faster: another
+  FOV held 12 s in all while the old one never shows up takes over, since the old one comes back after aiming or sprinting but
+  not after the option changed. If the old one does show up before the new one was held 30 s, what was learnt before the menu
+  is put back. Known limit: a sprint FOV that equals the old option (99 -> 90 with a 1.1x sprint) puts it back wrongly, until the
+  next menu. The view being at one zoom or sprint FOV most of the time for minutes would
+  mislead it. Games that never set `LockedFOV` keep `DefaultFOV`. Affects High On Life (its slider case, see 2026-12-24).
+- `[Gyro4All] ZoomReferenceFOV=` (what the settings panel edits) now goes before the profile's own sections in every module
+  that had one: `[View.*]`, `[Unreal3]`, `[Unreal2]`, `[Unity] ZoomReference=`. Before, the panel's slider did nothing there.
+- Unit tests: the key's parsing, the learning.
+- In game (Witchfire, Steam, without its profile, option at 90): `LockedFOV` is read (58.7 vertical), `unzoomed learnt from play:
+  90.0` 2 s after play starts (x0.577 until then), x1.000 from there on, kept through sprinting (one sample at 64.1 vertical,
+  x1.112) and three menus. In a 70-minute session the same way, the aiming FOVs scale too (vertical degrees): 38.9 x0.628,
+  31.7 x0.505, 15.2 x0.238; wider ones up to 66.2 x1.159. The reference stayed at 90.0 through all of it, dozens of menus
+  included.
+- In game with the profile, the option changed from 90 to 110 in the menu: `ZoomReference=` followed it by the first status line
+  after the menu, 10 s later (77.6 vertical, x1.000), and aiming then gave 49.4, x0.573. The learning, which runs alongside,
+  reached 110.0 24 s after the menu closed (12 s of the new FOV held, aiming and transitions apart). Not checked: High On Life.
+
+## 2026-12-25: Borderlands 2 (32-bit UE3) with the `Unreal3` module; Gyro4All Manager knows UE3
+
+- Borderlands 2 (Epic, `Binaries\Win32\Borderlands2.exe`, D3D9, no anti-cheat folder) is detected by `WillowGame\CookedPCConsole` and
+  needs no profile. GObjects `+0x16759D0` (156257 objects), UObject Index +0x20, Outer +0x28, Name +0x2c, Class +0x34, GNames
+  `+0x16335F4` (text +0x10), property offset field +0x60, SuperField +0x48, bool mask +0x80.
+- GamePlayers +0x48c, Player.Actor +0x40, Actor.Rotation +0x6c, Controller.Pawn +0x190, Actor.WorldInfo +0xe0, WorldInfo.Pauser
+  +0x348, bPlayersOnly +0x284/0x200, bIsMenuLevel +0x284/0x80000 (no WorldInfo.Paused). Zoom: PlayerCamera +0x670, CameraCache +0x2d4,
+  TPOV.FOV +0x18, DefaultFOV +0x6b8. Controller `WillowPlayerController`, pawn `WillowPlayerPawn`.
+- From the log of a session with 1.19.0 and a DualSense not under Steam Input: the turns are applied in play, the gyro goes off in the
+  pause and in menu levels, and the pitch stop is learnt at 90 degrees up. Not checked: vehicles, zoom compensation.
+- Panel (D3D9): in the first start the device was never captured (`System32 d3d9.dll's device creation hooked`, then no
+  `panel: captured D3D9 device`, `perf ... present: -`), so F10 showed nothing; a system dialog (`PickerHost.exe`) had the focus at
+  start. In the next start it was captured through CreateDevice (the device's vtable a heap copy: `a private copy with our hooks`)
+  and the panel drew and opened. A read-only look at that process: Windows' compatibility shims (`AcLayers.DLL`, `apphelp.dll`)
+  wrap d3d9's `Direct3DCreate9`, `IDirect3D9::CreateDevice(Ex)` and the device's `Reset`; RivaTuner's `RTSSHooks.dll` is loaded;
+  our hooks were in the `IDirect3D9` slots 16/20 and the swapchain's Present slot. Why the first start missed the device is not
+  known; no change made.
+- Zoom compensation never ran: `PlayerController.PlayerCamera` (+0x670) is null in play (+0x674 holds the class
+  `WillowPlayerCamera`) and no live `Camera` object exists (only `Default__Camera`, `Default__WillowPlayerCamera`).
+  Read-only reads while aiming: `WillowPlayerController.CachedFOVAngle` (+0xd90) goes 58.7 -> ~36.8; `PlayerController.FOVAngle`
+  (+0x6a0), `DesiredFOV` (+0x6a4) and `DefaultFOV` (+0x6b8, 58.7) don't move. Change (`Unreal3`): with no Camera object,
+  `zoom_fov` reads `WillowPlayerController.CachedFOVAngle` against `PlayerController.DefaultFOV` (or `ZoomReferenceFOV=`).
+  Log in game: `field of view 21.2, unzoomed 35.1 (vertical degrees), gyro x0.592` aiming; `48.0`, `gyro x1.408` at another
+  moment (a wider FOV than the default, which one not identified).
+- Borderlands GotY Enhanced (`Binaries\Win64\BorderlandsGOTY.exe`, 64-bit UE3, D3D11, `WillowGame\CookedPC`): `Unreal3` found no
+  GObjects (stick fallback): the x64 search tried UObject Index at +0x08 only (Mass Effect LE, Dishonored). Read live: GObjects
+  `+0x25AEDC8`, **Index +0x38** (stock UE3 fields before it, as Borderlands 2's +0x20 with 4-byte pointers). x64 now tries
+  +0x08..+0x80, +0x08 first. Then: Outer +0x40, Name +0x48, Class +0x50, GNames `+0x252CA50` (text +0x14), property offset
+  field +0x8c, SuperField +0x78, bool mask +0xb8; GamePlayers +0x4a4, Player.Actor +0x68, Actor.Rotation +0x9c, Controller.Pawn
+  +0x260, Actor.WorldInfo +0x11c, WorldInfo.Pauser +0x3f0, bPlayersOnly +0x364/0x10, bIsMenuLevel +0x364/0x1000; zoom through
+  PlayerCamera +0x6d4 (CachedFOVAngle +0xf48 too). Log: turns applied, pitch stop at 90 up, zoom reported (46.7 unzoomed).
+- GotY: the missions menu and the registration station (full-screen GFx menus) neither pause (Pauser empty) nor freeze the world,
+  so the gyro turned behind them. Live bool watch (`ue3tool` scene objects, F6 marks): `WillowHUD.bAnotherMovieOpen` and
+  `WillowPlayerController.bUIPlaneFOV` go 1 when such a menu opens and stay 1 until it closes (`PlayerController.bForegroundFOV`
+  the opposite, half a second later); `GameViewportClient.bDisplayingUIMouseCursor` flickers while open (not usable);
+  `HUD.LostFocusMute` is the window's focus. Change (`Unreal3`): `PlayerController.myHUD` -> `WillowHUD.bAnotherMovieOpen` sets
+  `EngineFrame::cursor` (gyro off: menu). Log in game: myHUD +0x780, bAnotherMovieOpen +0x310/0x10000; `gyro off: mouse cursor
+  shown` while each menu is open, `gyro on` when it closes.
+- The manager called every unlisted UE3 game unsupported and hid its install: it only knew Unity and UE4/UE5 (`Content\Paks`).
+  `ExeFinder.EngineOf` (was `ProbeEngine`) now also knows `Binaries\<platform>\<exe>` with `<root>\<Game>\CookedPC*`, as `find_cooked`
+  does. Those games are "Probably supported", without the camera probe's help, which UE3 doesn't have (`Game.HasProbe`).
+
+## 2026-12-25: Halo: Campaign Evolved: the Seraph's and the Warthog's driver
+
+- Seraph (vehicle type 13): `+0x278650` is hooked too. The update's hook still writes the turn to the angles; this one, in the same call,
+  puts the angles back and adds the turn to the yaw and pitch inputs (xmm2, xmm3), so it goes about the ship's own axes, past
+  +-1.49226, and holds off the roll's autolevel. Other vehicles don't reach it.
+- Warthog, driver's seat only: the gyro is off (`gyro off: no gameplay view (driving a Warthog)`), in both steering modes. The driver has
+  nothing to aim. The turret and the passenger seat keep it, and so do the other vehicles. This replaces a first version that only held
+  off the recentering of `DriverBased`.
+- The seat is asked for with the game's own calls, on its thread, from the hooked update, which makes the same calls right after
+  (`+0x276cca`): `+0x604670` (unit to vehicle and seat), `+0x11880` (object type, 1 = vehicle), `+0x607730` (seat flag; bit 2 = driver),
+  `+0x624e70` (vehicle type, 1 = jeep).
+- Each has its own signature; without a match only that part is missing. New log lines: `space fighter turn starts at ...: hooked`,
+  `seat check at ...`. In game the space fighter's hook goes in without errors.
+- Checked on the game's DLL mapped outside the game, running its own `+0x276c10` and `+0x278650` with made-up objects and the calls to the rest
+  of the game replaced: five orientations give the same result for the gyro as for the stick, a loop passes the vertical, and the
+  gyro is off for a jeep's driver only (not its other seats, a tank, a Ghost, a turret or on foot).
+- In game (DualSense over USB or basic Bluetooth, not under Steam Input): the gyro goes off in the Warthog's driver's seat and back on when
+  leaving it, comes back by itself after a load inside a mission, and both hooks come out cleanly (`MH_OK`) when the DLL unloads. The
+  log doesn't name the vehicle, so it can't tell the Seraph's turns from the others'.
+- After leaving a mission for the front end (`HaloModularPawn`) the old player control stays readable and the log says `gyro on`: nothing is
+  written, since the update doesn't run there and the queued turn is dropped.
+
+## 2026-12-24: Halo: Campaign Evolved: the camera is in the Blam! DLL, not in Unreal; turned there
+
+- `HaloCampaignEvolved.exe` is an Unreal shell (UE5: double rotators, `BP_MeteoritePlayerController_C`,
+  `BP_MeteoritePawn_C`, `BP_BlamCameraManager_C`) over a Blam! engine in `HaloSimulation_tag_release.dll` (next to the exe,
+  PE timestamp 1782442620, not packed, export `CreateBlamEngineShell`).
+- The probe works: 8 captures per run, 7 rotations follow the camera, and its live tests reject all of them.
+  `ControlRotation`, `PrevRotCamera`, `Camera.RelativeRotation` and both POVs are rewritten by the game; the two
+  `TransformComponent0` keep the turn without moving the camera. Dead end: the Unreal side only holds the simulation's output,
+  and the probe searches no memory of the DLL. The gyro runs through the stick fallback, which goes on and off and keeps
+  relearning the stick (yaw 73 to 337 deg/s).
+- The player control is laid out as in MCC's Halo 3 and later (`src/engines/halo/`), compiled with AVX, so none of the
+  module's signatures match. RVAs in `HaloSimulation_tag_release.dll`:
+  - `player control globals` (`0x9d0` bytes, allocated at `+0x26d1e0`): pointer in the DLL's thread-local block, slot `0xb8`
+    (TLS index at `+0xd73730`). A second allocation, `player control globals deterministic` (`0x40`), is at slot `0x3e0`.
+  - Entries: stride `0x198`, unit handle `+0x80`, desired yaw `+0x94`, desired pitch `+0x98` (radians, clamp +-1.49226).
+  - Update `+0x2771e0` (one direct call, at `+0x276def`). Its start `48 8B C4 C5 FA 11 58 20` stores xmm2 and xmm3: float arguments.
+  - Signatures, one match each: globals `65 48 8B 04 25 58 00 00 00 BF B8 00 00 00 C5 F8 28 F1 49 69 DE 98 01 00 00 48 8B 34 D0
+    48 8B 3C 37` (`+0x277259`); turn `C5 FA 58 B4 1F 94 00 00 00 41 BD FF FF FF FF 41 BC 14 00 00 00 C5 FA 11 B4 1F 94 00 00 00`
+    (`+0x27752a`).
+- Static only: neither read nor write-tested in the running game (it ran elevated, so the external tools were denied access).
+- `EvolvedEngine` in `src/engines/halo/` (`Engine=Halo: Campaign Evolved`), detected before Unreal by the DLL next to the exe: the
+  Unreal module reads the scene (menus, pause, field of view, probe) and the turn is queued for the player control, written
+  on the game's thread as for Halo 3. If the signatures don't match, it is the plain Unreal module, stick fallback included.
+- The hook is on the update's caller, `+0x276c10` (three callers), which reads the unit and both angles first; its signature
+  is at `+0x276c61`.
+- First run in the game: engine detected, both signatures and the thread-local slot found, but `MH_ERROR_UNSUPPORTED_FUNCTION` on
+  the hook, so the gyro still went through the stick fallback. MinHook 1.3.4's decoder (hde64) doesn't know VEX instructions
+  (`C4`/`C5` prefixes: AVX, BMI) and it decodes one instruction past the bytes it moves: 7 plain bytes, then
+  `C5 FA 11 58 20`. Any function with one there was refused, in every engine module.
+- Fix: `src/core/hde64_vex.c` decodes VEX instructions for MinHook's x64 trampolines, the rest still goes to hde64. MinHook's
+  sources stay unchanged: `trampoline.c` is built with `hde64_disasm=gyro_hde64_disasm`. Unit tests: lengths, a hook with VEX
+  right after the moved bytes, and one with a rip-relative VEX instruction among them. On the game's DLL mapped without
+  running it, both `+0x276c10` and `+0x2771e0` hook and unhook, and the trampoline returns to `+0x276c17`.
+- Zoom compensation: the Unreal module's reference, `PlayerCameraManager.DefaultFOV`, stays at 90 horizontal degrees whatever the
+  game's FOV setting. At 85 the gyro ran at x0.916 without a zoom (54.5 against 58.7 vertical); a zoom read 24.7. The reference is
+  now the game's setting: `GEngine.GameUserSettings`, a `UBlamGameUserSettings` (`/Script/BlamEngine`), integer properties
+  `FieldOfView` and `FieldOfView3rdPerson` (`+0x714`, `+0x718` in this build, read by name). The third-person one while the
+  camera is at it, else the first-person one, kept through a zoom. `ZoomReferenceFOV=` still goes first. Found from the exe's
+  reflection data. In game: `first person 85, third person 85`, x1.000 without a zoom (54.5 against 54.5), x0.424 zoomed (24.7).
+- Builds x64, unit tests pass, each compiled signature matches the DLL once.
+- In game (DualSense, no Steam Input), about 6 min: hooked, the update runs on one thread, 1300 degrees of yaw applied, and no
+  stick fallback, undone write or probe start. The pause menu stops the gyro. The log shows no checkpoint reload, vehicle
+  or pitch limit, so those are untested.
+- During a cutscene the view target is `BP_dUniCineCam_Spherical_C` (field of view 17.3) while the player control still has its
+  unit, so the gyro turned the player behind the scene. A view target whose class name contains `CineCam` now has no gameplay
+  view, so the gyro is off. Builds; not yet tested in the game.
+- Vehicles and turrets, read in the DLL only (no vehicle tested in the game). `+0x624e70` returns a vehicle's type, in the order of the
+  tag's `type-*` blocks: 0 human tank, 1 human jeep (Warthog), 2 human plane, 3 wolverine, 4 alien scout, 5 alien fighter, 6 turret,
+  7 mantis, 8 vtol, 9 chopper, 10 guardian, 11 jackal glider, 12 boat, 13 space fighter, 14 revenant. The hooked function
+  (`+0x276c10`) sends every seat to the common update `+0x2771e0`, except the driver of a type 13. The common update applies the
+  seat's yaw and pitch limits after the gyro's write, and nothing in it depends on the type, so the gyro should work there.
+  - Space fighter (Seraph), driver: `+0x278650` turns a full orientation, yaw `+0x94`, pitch `+0x98` and roll `+0x9c`, about the ship's own
+    axes. Two faults of our write (`on_update`): it adds to the world's yaw and pitch, so with the ship rolled the gyro turns
+    the wrong way; and it clamps the pitch to +-1.49226, while here the pitch goes to +-90 degrees, so any gyro movement stops
+    a loop near the vertical. Its stick idle timers (`+0x148`, `+0x150`, `+0x154`) level the roll while only the gyro moves.
+    Way to fix it: add the gyro to that function's yaw and pitch inputs (xmm2, xmm3) instead of the angles.
+  - Warthog, driver, only with the game's `ControllerWarthogDrivingMode=DriverBased` (the check is `+0x274780`): after a delay without stick input
+    (`+0x15c`, flag `+0x155`) the yaw is pulled back to the vehicle's heading. The gyro isn't stick input, so it would be
+    undone. `AimBased` doesn't do it. Way to fix it: restart that timer when the gyro turns.
+  - Seats with a `pitch auto-level` value pull the pitch back to it, faster with the vehicle's speed, whatever the input: a gyro pitch
+    fades there as a stick's does. Which seats have one is in the tags, not in the DLL. `bControllerAutoLookCentering` does
+    the same on foot.
+  - Tricks (Banshee loops and rolls, animation task `0x1c`) can set the player control themselves (tag flag `do not slam player control`):
+    a gyro turn is lost while one plays.
+
+## 2026-12-24: RDR Gatling gun: the gyro flickered between the camera and the right stick (#214)
+
+- In the mission "Mexican Caesar" (Steam build, 1.18.0) the gun's camera went `shown` / `left` 1017 times, half of the `shown`
+  spells 8 ms or less, with gaps of up to 40 s in which no orbit or cover camera updated either. Each time the gyro moved
+  between the camera and the stick fallback (or nothing, with the fallback off).
+- Cause: the gun counted as in use only while its position (`+0x100`) was within 5 cm of the render camera's
+  (`exe+0x22f8330`), checked anew every gyro frame. The log has no distances, so why the two part isn't known (shake or a
+  frame's lag would explain the short gaps, not the long ones).
+- Fix: slot `+0x70` of the gun's scripted camera (vtable `exe+0x1cac890`, update `exe+0x4245e0`) is replaced, and the gun is in
+  use while it updates, as for the orbit and cover cameras. It also keeps the scripts' state current, for the pitch. The
+  position stays as a second sign: from 5 cm, kept up to 1 m.
+- The gun's object is looked for again each time that camera starts, taking the one nearest to the render camera: it was
+  searched once per session, the first found, though its address changes.
+- New log lines: `rdr: Gatling gun camera update hooked`, `shown (it updates)` or `shown (at the render camera)`, and
+  `N turret updates` in the status line (0 while on the gun: its scripted camera isn't this one).
+- Builds x64 and x86, unit tests pass. In game (Epic build, DualSense over USB without Steam Input): one `shown
+  (it updates)` and one `left` for 43 s on the gun, no change to the stick fallback meanwhile, and about 128 updates a second
+  of the scripted camera in the 22 s the status line covers.
+
+## 2026-12-24: Fixes from a code review: controller reads, Godot search, RDR Gatling gun
+
+- XInput (`xinput.cpp`): `filter_chord` hides or gives back Start/Back as time passes, with the same `dwPacketNumber`, and games
+  that skip a number they have seen (SDL's XInput reader) lost the press. Each change of the filter's answer now adds to the
+  translated controller's packet number.
+- XInput (`pending_slot`, DOOM Eternal): a flight stick or pedals kept an idle controller connected all session. After 5 s
+  of frames without a controller of GyroLib's, the slot is no longer answered; a pad plugged in later is still shown.
+- Windows.Gaming.Input (`wgipad.cpp`): reads are idle while the panel has the controller. `RawGameController` axes have no known
+  layout: they go back to their last reading at rest (each near 0.5 or 0), and stay as they are if none was seen.
+- Buffered DirectInput (`dinputpad.cpp`): the events dropped under the panel left `data_down` and the filter with Start and Back
+  held. Both start again there; `data_shown` stays, so a press the game was given still gets its release.
+- Steam Controller joined through the game's own Steam Input: not when `GetInputTypeForHandle` gives another maker's type
+  (2, 3, 5 to 13). GyroLib names every such endpoint "Steam Input controller", so the name tells nothing. Unknown types
+  still join.
+- Godot search (`godot_search.cpp`): it ends when the 6 test rounds of the missing axis are used up, or after 12 scans in which
+  nothing followed the camera (`godot: search: ...: given up for this camera`). It stops the gyro at most 30 times
+  between test rounds, and while a test waits for the camera to rest it only stops it 0.6 s at a time.
+- Godot profiles: `WritePrivateProfileStringW` turns names outside the system's code page into `?`. `settings::make_utf16`
+  makes the profile UTF-16 first, keeping what it had. `stable_path` writes automatic names as `@Camera3D@*`, also when comparing with
+  keys saved before.
+- RDR Gatling gun: turned directly only while the scripts' pitch variable resolves; until then the gyro goes as right stick, with a log line.
+- Builds x64 and x86, unit tests pass (`stable_path`, `make_utf16` added). Not tested in any game.
+
+## 2026-12-24: Gyro4All Manager: faster start and scan, Linux paths
+
+- `DirectoryInfo.LinkTarget` opens every folder: half of a warm scan (152 ms for 6106 folders, 0.3 ms for `Attributes`).
+  `ExeFinder.Walk` now asks it only for folders marked as reparse points; under Wine it enters none of those (a prefix's
+  `dosdevices/z:` leads to `/`).
+- `Scanner.Scan` reads four games at a time, and delivers them in the same order (21 games, warm: 335 ms before
+  both changes, 140 after). A game that may be another record of one before it
+  (`SameGame`: same folder, one inside the other, or the same Steam app id) still waits for its turn. The app id is for Linux,
+  where Steam's folder has two paths (`~/.steam/steam`, `~/.local/share/Steam`).
+- Epic's `.item` of Unreal Engine and its plugins (`UE_*`, categories `engines` and `plugins`) are left out.
+- `PublishReadyToRun`: window in about 515 ms instead of 815 (exe 63 MB instead of 50). Without the single-file compression it would
+  be 365 ms and 139 MB: not done. The payload's version is read off the window's thread.
+- An unreadable folder in Steam's picture cache closed the manager; now that game goes without pictures.
+- `Report.Scrub` also replaces the user's name in `/var/home/<name>` (Fedora Atomic, Bazzite) and `/media/<name>`.
+- Not checked: Wine/Proton, a library with Unreal Engine, a scan with a cold disk after the change.
+
+## 2026-12-24: The controller also reached the game under the panel (official Steam Input layout)
+
+- The Last of Us Part II, official layout: the panel is navigated with the real controller through SDL, and the game still
+  got its buttons and sticks. It reads them as Steam Input actions (`SteamAPI_SteamInput_v006`), and on the accessor route
+  those reads were only hooked for engines with `steam_menu_actions` (No Man's Sky). The XInput and PlayStation pad holds
+  don't apply: there is no such pad there.
+- Hooking `ISteamInput` alone (`hook_game_reads`, digital slot 17, analog slot 21 in this game's `steam_api64.dll`) held
+  nothing back: 0 reads came through it with the panel open. The game gets both `SteamInput006` and `SteamController008`,
+  and the pointer it reads its controllers through (`exe+0x9162E60`; reads at `exe+0x198881E` and `exe+0x1988845`) is
+  the `ISteamController` one: digital slot 12, analog slot 15, same structs.
+- Fix (`host.cpp`, `hook_accessor_reads`): the first time a panel takes the controller while Steam Input has one connected,
+  both interfaces get a private vtable with those reads held. The `ISteamInput` half is the part of the reverted Horizon
+  Forbidden West work that held the reads there. Any game on this route gets it, from its first panel opening on.
+- The hold now also follows `panel_has_pad`, so the press that closes the panel is kept until its buttons are released.
+- New log line as the hold ends: `panel: while it had the controller, the game's Steam Input action reads held back: ...`.
+  0 reads there would mean the game takes its actions another way (action event callbacks, for one).
+- Not covered: Start + Back opening the panel still reaches the game, since its action names aren't known.
+- Builds x64 and x86, unit tests pass. In game (The Last of Us Part II, `28DE:1303` emulated controller, official layout):
+  both interfaces hooked, 10,000 to 25,000 reads held back per panel opening, 121 to 338 of them with input, and none
+  reach the game; the controller works again once the panel closes.
+- Same build in Outer Wilds (Steam's virtual pad, XInput): one controller, pair joined, 95% of camera updates turned, the panel
+  keeps the controller from the game through the XInput hold. The action hooks stay out there: Steam Input's API reports no
+  controller to that game.
+
+## 2026-12-24: Steam Controller on Windows: two controllers in the panel and no Steam Input mouse row
+
+- `unhide_steam_controller` (`host.cpp`) shows the real controller to GyroLib, for its touch sensors. GyroLib's SDL then has
+  two: the real one (gyro, no Steam handle, so no Steam Input mouse row, and `steammouse.cpp` passes Steam's mouse through)
+  and Steam's virtual pad (the row, no gyro). GyroLib's own pairing with its sensor reader gives up too: `automatic_sensor`
+  (`core.cpp`) wants no other controller of the same vendor. Long-press blocking also went: the selected pad was the real
+  one, not the XInput one the game reads.
+- It depended on two accidents. Only `1302` and `1304` were shown, not `1303` (Bluetooth) or `1305`. And the function gave up
+  without a log line on a `SDL_GAMECONTROLLER_IGNORE_DEVICES` longer than 4096 characters: Steam's list has about 12,100 with
+  Steam Input on for every kind of controller, about 900 with it off. With the long list the real one stayed hidden and
+  everything worked, through GyroLib's sensor reader (touch sensors included).
+- Reproduced in Outer Wilds (Steam Controller 2026 emulated by a Steam Deck over Bluetooth, `28DE:1303`) by showing `1303` and
+  reading the whole list: two "Steam Controller" entries, no row, with Steam Input at its default and on.
+- Fix: the four IDs are treated alike, the list is read whatever its length, and `join_with_virtual_pad` runs on Windows too
+  (it was for Wine only). `find_pad` (`xinput.cpp`) takes Steam's virtual pad of a joined pair on Windows; under Wine it
+  still takes the first one, as tested on the Deck.
+- New log line: `gyro: Steam's launch environment: ...`.
+- Under a game's official layout (The Last of Us Part II, the same emulated controller) Steam makes no virtual pad, and its
+  list has 985 characters, so the real one was shown there before this change too with `1302` / `1304`. The panel then had
+  "Steam Controller" (SDL, `motion source 1`, selected, no row, Steam's mouse passing through) and "Steam Input controller"
+  (the game's API, `motion source 2`), and Gyro4All showed the real one to the game as an Xbox controller besides Steam
+  Input's. Fix: with no virtual pad, `join_with_virtual_pad` joins the real controller with the only `GL_SOURCE_STEAM`
+  endpoint, under Wine too; `xinput::frame` never shows a controller Steam Input has or had in the session.
+- Known: Steam's endpoint appears only once the game has focus (about 7 s after its window there), so until then the real
+  controller can still be shown as an Xbox one, and is withdrawn after.
+- Builds x64 and x86, unit tests pass. In game (Outer Wilds, the same emulated `28DE:1303`): one controller with the row, the
+  pair joined, `steam mouse: blocked (Block)`, long-press blocking available, motion data and touch sensors read, and the
+  gyro turns the camera in play. Steam sent no mouse motion in that session, so Block and Convert were set but had nothing
+  to act on. In game (The Last of Us Part II, official layout, the same controller): the game's Steam Input endpoint joined
+  0.4 s after it appeared, one controller, `steam mouse: blocked (Block)`, the Xbox controller withdrawn (it had been shown
+  for 8 s at start), 97-99% of camera updates turned, zoom compensation working. With the game in the background Steam makes its
+  virtual pad again and it is joined too. Not tested yet: any `1302` / `1304` hardware, and the API join under Wine.
+
+## 2026-12-24: Steam Input mouse row shown but not applied under a game's official Steam Input layout
+
+- The Last of Us Part II (`tlou-ii.exe`, DualSense under Steam Input): the game reads the controller through
+  `SteamAPI_SteamInput_v006`, SDL sees no pad (`xinput: not shown: no controller`) and the motion comes from GyroLib's Steam
+  reader (`motion source 2`). GyroLib shows its Steam Input mouse row for such an endpoint (`steam_input_available`:
+  `GL_SOURCE_STEAM`), but `steammouse.cpp` only looked for a Steam handle on an SDL pad, so Block and Convert did nothing:
+  `steam mouse: passes through (the controller isn't under Steam Input)` for the whole session.
+- Fix: `selected_group_under_steam_input` (`host.cpp`) also counts a connected `GL_SOURCE_STEAM` endpoint of the selected
+  controller, the same rule as the row's. It also marks the session as Steam Input's for the DualSense learning
+  (`nativepad::steam_input_seen`), as for the other routes.
+- Under Wine/Proton, Block (the default) now also drops a physical mouse's motion in these games, as in the others under
+  Steam Input.
+- Builds x64 and x86, unit tests pass. In game (The Last of Us Part II, Steam Controller as in the entry above, a layout that
+  sends mouse motion): Pass through, Block and Convert movement work; 468 to 723 injected motions blocked every 10 s, their
+  Raw Input packets emptied.
+- Same game and layout with a DualSense and a Pro Controller (`057E:2009`) under Steam Input: only "Steam Input controller"
+  in the panel, as expected (both are in Steam's ignore list, Gyro4All shows only Valve's own, and there is no virtual pad).
+  The row's mode is applied (`converted`), the game's action reads are held back under the panel, and the panel has no
+  controller navigation. Motion from Steam: 53 to 81 samples/s (DualSense), 32 to 36 (Pro Controller), where the gyro turned
+  the camera in 42% of 76 updates/s, none of them without a new sample.
+
+## 2026-12-23: RDR cover camera: hooked like the others
+
+- **The game's cameras are scripted** (CMX, `game\camera.rpf`). One object each in the static arena, `{vtable, name}`, all
+  updated through slot `+0x70`. Vtable / update: `Cover_Camera` `exe+0x1cac410` / `0x41c3e0`; `Roam_Camera` `0x1cac4f8` and
+  `Roam_Camera_Clamped` `0x1cac5b0`, both `0x41de90` (the two already hooked); `Roam_Derivative_Camera` `0x1cac680` /
+  `0x421400`; `Focus_Camera` `0x1cabb80` / `0x416600`; `Duel_Camera` `0x1cac730` / `0x422be0`; `Gatling_Camera` `0x1cac890` /
+  `0x4245e0`; `CutToSplineLockedCamera` `0x1cac9f0` / `0x425110`; `InterpolateSplineCamera` `0x1cac948` / `0x425af0`;
+  `MeleeCamera` `0x1cacad8` / `0x426f20`; `Targeting_Camera_New` `0x1cacba0` / `0x428740`; `TransitionToMoverArc` `0x1cacda0` /
+  `0x42c2e0`; `SetAllSimple` `0x1cab970` / `0x406010`. To find one: an arena object whose second qword points to its name.
+- **Script state**: camera `+0xb8` (set while it runs) -> `{previous, current, game}`; each -> `*` -> set, `+8` -> table of
+  pointers to variables. Previous and current: 4 = pitch (up positive), 13 = yaw (left positive), radians. Slot `+0x90`
+  (`exe+0x405d80`) publishes a camera's result into the current one.
+- **Cover** starts from the previous state: parameter 1 (list at `*(*(cam+0xa0))`, 16 bytes each: pointer, type 1 = value,
+  2 = node) is a direct pointer to its yaw variable, and its pitch node reads the previous pitch. Results at `+0x150` (yaw) and
+  `+0x164` (pitch), as in the riding camera.
+- **Recentring in cover**: the script turns the view to the cover's direction until it gets there or the stick is touched. The
+  yes/no value is a delay node (vtable `exe+0x1d07890`, value `*(+0x48)`, next `*(+0x40)`) that both pitch and yaw select on; it
+  rises when the cover begins and with game variable 167 (a timer over 0.5 s, by the code the time since the player stopped).
+- Module: slot `+0x70` of `Cover_Camera` replaced; the gyro's turn is added to the previous yaw and pitch right before the
+  original, and the recentring value is cleared, as the stick does. The Gatling gun's pitch goes to the current state's
+  variable 4, found through the same tables.
+- **Dead end, removed**: finding the yaw and pitch variables by the shape of the memory around them (a pointer at `+8` to an
+  object with a vtable in `exe+0x1d08000..0x1d09000`). That pointer is only what the heap block held before (the script
+  language's function table: `VectorToBearing`, `ClampRange`...). Several sets matched, so the live one had to be guessed by
+  watching the view, which failed on fast turns and after the window lost focus and sent the gyro to the stick meanwhile.
+- **The game's exception handler reports guarded reads too**: a first-chance access violation inside our `__try` was reported as a
+  crash and the gyro didn't start. Pointers are only followed inside the arena (`exe+0xe000000..0x10000000`, all mapped).
+- Builds, unit tests pass. The structures were read in a running game in cover, and the new hook turns the view there.
+
+## 2026-12-23: Gyro4All Manager: games of the new Epic launcher
+
+- The Epic Games Launcher rewritten in 2026 (seen: 0.139.0, per user in `%LOCALAPPDATA%\Epic Games\Launcher`) writes no
+  `Manifests\*.item` or `LauncherInstalled.dat` entry for what it installs, so those games weren't listed. It writes
+  `HKCU\SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall\EpicGames-<AppName>` (`DisplayName`, `InstallLocation`,
+  `EpicAppId` = `namespace:item:AppName`), now read by `Core/Stores.cs`. Games installed with the former launcher have no such
+  key but keep their `.item`: both are read. The launcher's own list is
+  `%LOCALAPPDATA%\com.epicgames.eglv2\installations.jsonl` (append-only, without the games' names): not used.
+
+## 2026-12-23: Manager: translated notices, and the pad's buttons to click in the settings form
+
+- The notices (`online-notices.json`) were English in every language. An entry takes `translations`, by language code; what is
+  missing shows in English, and managers up to v1.17.0 ignore the field. The welcome notice has Russian. A unit test checks that
+  the buttons a translation names in bold are called so in the window.
+- A setting that takes several buttons was only a text box, and names typed in the user's language ("треугольник") were refused on
+  saving. Every button of the pad is now below the box: a click adds it or takes it out, and names typed by hand light theirs.
+- Unit tests pass; both windows checked on Windows in Russian. Not tested under Wine/Proton.
+
+## 2026-12-22: Mafia II: Definitive Edition: F10 opened a panel that didn't show (since v1.16.0)
+
+- Symptom (Steam, with ReShade as `dxgi.dll`): the gyro works, F10 is received and the log says `panel open`, nothing on
+  screen. The log had `swapchain ... is D3D10` and `D3D10 renderer ready`; v1.15 on the same PC had `is D3D11`.
+- Cause: Call of Juarez's fix asks the device for `ID3D10Device` first, taking a D3D11 device never to answer for it. It does,
+  once anything in the process called `ID3D11Device1::CreateDeviceContextState` for `ID3D10Device` (who does it here was not
+  looked for). Checked with a small program: a D3D11 device answers only for `ID3D11Device` before that call, for both after.
+- Fix (`src/panel/dxgi_api.hpp`, used by `overlay.cpp` and `panel_main.cpp`): when the device answers for both, its feature
+  level decides. The same program: D3D10 devices report 10_0 / 10_1, the D3D11 one 11_0 before and after the call.
+- Verified in Mafia II (Steam, ReShade, Steam Controller 28DE:1302 through Steam Input): the user sees the panel again and the
+  gyro works; the log says `is D3D11`, `D3D11 renderer ready ... (feature level B000)`. Call of Juarez (DX10) not run again.
+
+## 2026-12-24: Cyberpunk 2077: turret mounted on a vehicle: gyro on
+
+- The gyro was off there: the active camera (FOV 60) read as a cinematic. It is the `gameCameraComponent` of the turret, a
+  `SecurityTurret` (script class, a `SensorDevice`), which the scan of the camera system and the player doesn't list.
+- Path (2.51, read in the running game): `PlayerPuppet` `+0x4F8` -> the device's `gameDeviceCameraControlComponent`: `+0x50` the
+  device, `+0xA8` the player, `+0xC0` its `animAnimFeature_DeviceCameraControlled`, `+0xE0` the camera (world orientation `+0xF0`),
+  `+0x110`/`+0x114` yaw limits (0/0, none), `+0x118`/`+0x11C` pitch limits (335/70: -25 to 70), `+0x120` the base's last orientation.
+- The view's source: the feature's `+0x40` yaw (grows to the left), `+0x44` pitch (up) and `+0x48` roll, in degrees relative to the
+  device's base. The control's update (`exe+0x2391800`) reads them, adds the stick, limits them and stores them back.
+  Write test: 5 degrees on each turned the camera by as much and stayed.
+- `red_engine.cpp`: camera kind "controlled device"; the gyro is added to those two angles, the pitch kept within the limits. A turret uses
+  the weapon drawn view; another device's camera (surveillance cameras, the same component) the on-foot one.
+- In game (GOG, DualSense), the turret on a car: recognised, turns applied on both axes, back to the on-foot view on leaving it.
+- The helicopter's turret in Johnny's memory (Love Like Fire), from the game's files only: the quest phase that runs it
+  (`basegame_4_gamedata.archive`, path hash `a7ee0a1ce5de2968`; scene `q101_06c_memories_p2`) sends `QuestForceTakeControlOverCamera`
+  to a `SecurityTurretControllerPS` in the slot `turret`. The Panam mission's scenes (q104) with a car turret send the same action
+  to the same class. In game (GOG, DualSense) it is the same path: recognised as `controlled device (SecurityTurret)` with the player
+  still a `PlayerPuppet`, gyro on for the whole turret part.
+- **Not tested in game**: surveillance cameras.
+
+## 2026-12-24: Cyberpunk 2077: the Basilisk: its hull follows the camera; gyro on
+
+- Recorded read-only (`games/Cyberpunk2077/recentre_sampler.py`, 47 s), first person, gyro off. Turning with the left stick, the
+  camera leads and the hull trails it by 15 degrees. On release the camera's heading holds still (within half a degree) while the hull
+  catches up, overshoots by 4.7 degrees and settles in about 10 s. The look yaw (camera minus hull) only makes up for the hull, through
+  the camera input (FPP `+0x360`, `+0x44`), so the idle time `+0x404` stays 0. The same with `gyro4all.asi` taken out: it is the
+  game's, not Gyro4All's; no other camera or vehicle mod was found loading.
+- The seat reads as driving without a weapon (`+0x400` 1, `+0x454`/`+0x460` 10/50; pitch limits -20/25 in first person, -15/40 in
+  third), so the gyro was always off there.
+- What tells it apart: its class `vehicleTankBaseObject`, at `vehicleTPPCameraComponent` `+0x320` and, for first person, at the
+  player's `moveComponent` `+0x270` (both read in the running game, the same object).
+- `red_engine.cpp`: gyro always on in it, in both cameras, through the same writes as the other vehicles. In first person without
+  the recentring's hold and stick nudges; in third person any turn restarts the recentring's time.
+- In game (log): recognised, turns applied in first and third person. **Not checked**: that `moveComponent` `+0x270` changes on getting
+  into another vehicle (no ordinary car in that session).
+
+## 2026-12-23: Cyberpunk 2077: gyro in the vehicles' third-person camera, weapon drawn only
+
+- `vehicleTPPCameraComponent` (camera system `+0x48`, 2.51). Recorded read-only at 30 Hz in a car (`games/Cyberpunk2077/tpp_sampler.py`,
+  `tpp_check.py`), then read in the exe:
+  - `+0x3B0` its world orientation (within 0.05 degrees of the active camera in 3000 samples). `+0xD0`/`+0xF0`, which the learning
+    kept, only match while it looks straight ahead: the view read as `cinematic` the rest of the time.
+  - `+0x400` pitch, down positive, limits `+0x538`/`+0x53C` (-28/80). `+0x404` yaw, left positive, relative to the direction `+0x4F0`.
+  - `+0x4D0` time without input, `+0x500` the recentring's progress (0 to 1). `+0x504`..`+0x507` looking back. `+0x278` 0 to 1 with a
+    1.5x zoom, only with a weapon out: taken as aiming.
+  - `+0x320` handle to the vehicle; its `+0x5BC` is the recentring's delay (2.9 s). The component's owner is the PlayerPuppet, not the
+    vehicle, so motorcycles were taken for cars.
+- Stick input goes in at `exe+0x265f4a0`: yaw added, pitch subtracted and clamped, `+0x4D0` and `+0x500` zeroed. `exe+0x265f770` makes
+  the camera from them and recentres once the vehicle's delay has passed.
+- Weapon drawn: `+0x454`/`+0x460` of the player's FPP camera, as in the first-person seat: 0 in all samples with the weapon slot at 3,
+  not 0 in all with it at 2 (in a vehicle 3 is a weapon out; on foot 3 is empty hands).
+- `red_engine.cpp`: the gyro writes the same fields, in one view, `Vehicle 3rd person aim` (id 2, was Car; Motorcycle, id 3, removed); off without a weapon drawn or looking back. The
+  game's recentring stays while driving: a gyro turn restarts its time only while aiming (`+0x278`) or when the turn is deliberate
+  (1.5 degrees net in about 0.3 s, a guess to tune).
+- In game, in a car (log, build before the views were merged): recognised at once, on and off with the weapon, turns applied, and the
+  aiming zoom (camera system `+0x53C`, up to 1.49x) reached the zoom compensation. **Not confirmed**: whether the recentring behaves
+  as intended, motorcycles, the merged view.
+
+## 2026-12-23: Cyberpunk 2077: the seated view's recentring held off at its timer
+
+- Aiming from a vehicle seat in first person, the look yaw went back to 0 every ~1.5 s: the stick nudge (2026-11-04) only reacted
+  once it had started, after losing up to tens of degrees.
+- **Cause** (static, 2.51 `exe+0x20f38b0`, called from the FPP camera's input function `exe+0x20ef960`): with `headingLocked`
+  (`+0x3F6`), a speed `+0x3F8` above 0, the flag `+0x408` and no camera input this frame, `+0x404` adds up the time; at `+0x3FC`
+  seconds it sends the animation graph the input `input_reset_speed` = `+0x3F8`. Any input zeroes `+0x404` and sends 0. The gyro
+  writes the look node, so for the game there is no input.
+- **Measured** (read-only recording, 60 Hz): speed 3.0 in the seat, delay 1.0 s driving and 1.5 s with a weapon drawn; from the
+  moment the timer runs out the yaw decays by 3.02 per second (median of 192 samples).
+- **Fix** (`red_engine.cpp`, `hold_recentre`): `+0x404` written to 0 every frame while seated with a weapon drawn. The nudge stays for
+  a recentring already started when the weapon is drawn (the graph keeps its last speed until there is input) and as a safety net.
+- Not the cause: `+0x454`/`+0x460` and `+0x444..+0x450` only soften the look near its limits; `resetYawSpeed` of the node's inputs
+  (FPP `+0x360`, `+0x78`) stays 0 meanwhile.
+- Also fixed: with `StickFallback=0` the "camera wasn't found" notice came up at every start, in the menu. The module now sets
+  `no_camera_for_now`, except when the address lookup fails or an active camera isn't recognised for 15 s of play.
+- Builds, unit tests pass. In game, aiming from the car seat no longer recentres (no log of that session was kept); the notice
+  no longer comes up at start (log). Tool: `games/Cyberpunk2077/recentre_sampler.py`.
+
+## 2026-12-22: Cyberpunk 2077: the weapon wheel and pop-ups through the game's blackboards
+
+- The game's blackboards can be read by name. `gameBlackboardSystem` (a game system) `+0x48` = DynArray<Handle<blackboard>> (90 of
+  them). A blackboard: `+0x48` DynArray of its fields' names (FNV-1a 64), `+0x58` DynArray of their values in the same order
+  (24-byte variants: the type's address with bit 0 set when the value is inline, the value at `+0x8`), `+0xD0` its own name.
+- Bools set while each is open, all with gyro and stick fallback off (`red_engine.cpp`, `kOverlayFlags`; log `red: <name> open: gyro
+  off` / `closed`): weapon wheel `UI_QuickSlotsData` `UIRadialContextRequest`; radio and vehicle call `UIGameData`
+  `Popup_Radio_IsShown` and `Popup_VehiclesManager_IsShown`; phone `UI_ComDevice` `ContactsActive` and `SmsMessengerActive`. A Bool
+  never set in the session has no type yet (0): read as closed.
+- Not used: `quickhackPanelOpen` (the view still turns while scanning), `Popup_IsShown` (tutorials and other pop-ups).
+- In game: the weapon wheel (5 times) and the phone contacts turned the gyro off and back on (log). The radio, the vehicle call and
+  the phone messages haven't shown in a log yet, so their fields are **not confirmed**.
+- `PlayerStateMachine` (with `gamePSMVehicle` and the like) isn't among those 90: it is a blackboard per entity, elsewhere.
+- `games/Cyberpunk2077/blackboards.py [seconds]`: read-only, prints the blackboards' inline values by name as they change.
+
+## 2026-12-22: Cyberpunk 2077: the passenger's view in a scripted chase
+
+- 1.17.0 turned the gyro off for the whole scene (`neither on foot nor seated`): the camera is the player's
+  `gameFPPCameraComponent`, but its flags match none of the known states. Recorded in the nomad prologue's chase
+  (`games/Cyberpunk2077/passenger_sampler.py`, read-only, 20 Hz): moveComponent `+0x158` 0, FPP `+0x400` 0, FPP `+0x418` 0,
+  `+0x454`/`+0x460` 0/30, limits pitch -21/80 and yaw +-180. The look node turns the head as on the chair (yaw `+0x1AC`, pitch
+  `+0x1B0`, read back at FPP `+0x42C`/`+0x430`). The same three flags at 0 also show while a save loads, with all limits 0.
+- `red_engine.cpp`: any combination of the flags other than on foot and the vehicle seat is written like the chair; gyro off
+  while the yaw limits are 0. Each change of the flags is logged with the limits (`red: first-person state: ...`).
+- First build, in game: the gyro turned the view but stalled, 67 times in about 90 s (`the camera doesn't follow the look node
+  now`). From the recording, and the fixes:
+  - The outputs trail the node's totals: 0.27 degrees median, 7.6 at the 99th percentile, 15.4 at most, never over 10 for two
+    samples in a row. The check allowed 10 on every frame. Now the gyro goes off only after 300 ms of difference.
+  - The yaw goes from 180 to -180 and back (the stick turns all the way round; 38 times in the scene): the check took that for a
+    360 degree difference, and `limit_turn` stopped the gyro at 180. Now differences are taken around the circle, and with
+    limits of +-180 the yaw isn't clamped and the value written wraps.
+  - Paused, the node keeps our writes without taking them, and the view jumped 9, 37 and 30 degrees on resuming. Now, when its totals
+    haven't moved for 150 ms after a write, the writes are undone and the turn dropped until the camera moves (retry every
+    500 ms). The chair has it too; the on-foot pitch and the vehicle seat don't.
+  - The 300 ms wait after a change of the limits is for the chair only: in the chase they also ramp (drawing a weapon), with
+    the camera following the node.
+- Second build, in game (GOG): the chase ran 79 s with the gyro on throughout, no stall (67 before); chairs before and after
+  it written as before, gyro off only while sitting down or getting up. The game wasn't paused in the chase, so dropping the turn
+  when paused is **not tested in game**. A first-person cinematic with a free look may now take the gyro too.
+- The game's own states (names in the exe and `final.redscripts`): `GameplayTier` (`Tier1_FullGameplay`, `Tier2_StagedGameplay`,
+  `Tier3_LimitedGameplay`, `Tier4_FPPCinematic`, `Tier5_Cinematic`), `gamePSMVehicle`, `gamePSMHighLevel` and other `gamePSM*` enums,
+  probably in the `PlayerStateMachine` blackboard. Where their current values are in memory: not found. A vehicle passenger
+  without a weapon still counts as driving (gyro off): the flags above don't tell them apart.
+
+## 2026-12-22: Core: a key held as the panel opens stayed pressed for the game
+
+- The Last of Us Part II, after opening the panel with the keyboard: the prompts kept switching between keyboard and
+  controller. The game picks the device in `exe+0x139BFC0`: controller while the pad has input, else keyboard and mouse while
+  any key bit (three qwords at `+0x10A78` of `[exe+0x4250BB8]`), mouse button (`+0x10A90`) or mouse motion (`+0xE5F0`) is set;
+  the result is `+0xE5D8` (1 = keyboard and mouse). Read live with no key down, bit 38 of the third qword stayed set, and
+  `+0xE5D8` went to 1 every time the pad was still. The bits were clear while the game wasn't in front.
+- The game registers the mouse and the keyboard for Raw Input (`exe+0x19EA730`). While a panel has the mouse the window
+  procedure consumes every WM_INPUT, the keyboard's too: a key pressed before the panel opened (the menu key) lost its release.
+- Now the keys held as a panel takes the input are remembered, and their release reaches the game, through WM_INPUT and
+  through WM_KEYUP (`releases_held_key`, `overlay.cpp`). Not tested in game yet.
+
+## 2026-12-20: Core: GyroLib's Start + Back panel shortcut kept from the game
+
+- Symptom (MOLDRISE, Godot): Start + Back opened GyroLib's panel and both buttons also reached the game (pause and map).
+- Frame-level masks (`longpress::Mask` hide/tap from the per-frame host) don't work for this: games read the controller on
+  their own threads, ahead of Gyro4All's frame. A lone press held back there and replayed as a tap reached MOLDRISE twice
+  (the first report already had it): its pause opened and closed. So the decision is made on every read the game makes.
+- `core/menu_chord_filter.hpp` (`MenuChordFilter`, unit-tested): a lone Start or Back is held back up to 40 ms for its
+  partner; both down: both hidden until both are up; a lone press released inside the window is given as a 50 ms press;
+  held longer it goes through 40 ms late. Window from a measured DualSense (USB, two-finger combos): gap median 6.2 ms,
+  p90 11.7 ms, max 20.6 ms (16 combos). Enabled while the game has focus, the panel isn't neutral, the overlay is
+  available and GyroLib's gamepad menu shortcut is on (`host.cpp`).
+- Applied on each read path:
+  - `nativepad.cpp`: the game's own PlayStation HID reports (`chord_filter`, per device, Create 1/0x10, Options 1/0x20).
+  - `xinput.cpp`: the controller shown as XInput and real XInput slots (`filter_chord`, per slot; `XInputGetState`,
+    `XInputGetStateEx`, `XInputGetKeystroke` for the translated pad). New: the inline export hooks now also cover
+    `XInputGetStateEx` (ordinal 100, xinput1_3/1_4). MOLDRISE under Steam Input read Steam's virtual pad only through it,
+    called from `MOLDRISE.exe+0x12697fe` (its SDL) after `GetProcAddress`, so nothing filtered it (`XInputTrace=1`:
+    `xinput1_4.dll!XInputGetStateEx called from MOLDRISE.exe+...`, no `the game polls` line). The game never polled
+    `XInputGetState`, registered Raw Input only for mouse and keyboard, and opened no DirectInput controller.
+  - `dinputpad.cpp`: `GetDeviceState` (DIJOYSTATE/DIJOYSTATE2) and `GetDeviceData` (Start/Back events taken out, the
+    filtered state's changes appended while the game's buffer has room). Button numbers: vendor 054C Back 8 / Start 9,
+    045E and Steam's virtual pad 28DE:11FF Back 6 / Start 7; other controllers left alone.
+  - `host.cpp` Steam Input actions: `hk_vdigital` filters the game's reads of its Start and Back actions (reads the other
+    action itself). Actions: an engine's `steam_menu_actions` (No Man's Sky; the game's action reads are now hooked on the
+    accessor route too, so they also read released while a panel captures the controller), or the old-Steamworks reader's
+    `button_start` / `button_touchpad` (Horizon Zero Dawn).
+  - New `wgipad.cpp`: Windows.Gaming.Input `IGamepad::GetCurrentReading` (slot 8, Menu/View) and
+    `IRawGameController::GetCurrentReading` (slot 13; vendor 054C buttons 8/9, 045E and 28DE 6/7). Once the game has
+    loaded `Windows.Gaming.Input.dll`, a worker thread of ours (MTA) activates the statics and patches each class's
+    shared vtable once a controller exists. Calls from Gyro4All's folder (GyroLib and its SDL) pass.
+- Not covered: GameInput, Raw Input/HID reads of non-PlayStation controllers, a real controller's `XInputGetKeystroke`,
+  other DirectInput/WGI controllers (unknown button numbers). The first button still reaches the game when the second
+  comes more than 40 ms later.
+- Builds x64 and x86, unit tests pass. In game: only MOLDRISE's HID route before the 40 ms window and Steam Input fix;
+  the XInputGetStateEx, DirectInput, Steam Input action and WGI paths are untested.
+
+## 2026-12-21: UNCHARTED: Legacy of Thieves Collection (Naughty Dog engine): both games work
+
+- **Status (2026-12-24, 1.18.0): UNCHARTED 4 and The Lost Legacy work in game**, zoom compensation included. No gyro by design:
+  driving, the fixed camera after a climb, hints. The entries below are in the order of the work; "no layout yet" and
+  "stick fallback" in the first ones are superseded.
+- Steam app 1659420, build 11603225. Two exes, one per game: `u4.exe` (Uncharted 4, PE timestamp `0x649F605C`, image size
+  `0x6E4D000`) and `tll.exe` (The Lost Legacy, `0x649F75A0`, `0x7047000`), both built Jun 30 2023, plus `u4-l.exe` and
+  `tll-l.exe`. SteamStub `.bind` section, but `.text` is not encrypted on disk (entropy 6.6): read statically. No anti-cheat.
+- Unlike Part II, both keep RTTI and the engine's function-name strings (profiler scopes and asserts:
+  `CameraControlStrafe::Prepare`, `CameraControlZoom::Prepare`, `CameraManager::Get`,
+  `CameraManager::GetCurrentCameraIncludingOverride(void) const`), so the code is found by name. New tool
+  `tools/naughtyDog/ndscan.py` does it from the exe (README there). On Part II it finds the zoom Prepare `exe+0x83FAE0`
+  (the known one) and nothing else.
+- Same camera classes as The Last of Us (46 `CameraControl*` / `CameraManager*` RTTI names, including
+  `CameraControlStrafeSwimBase`, `...SurfaceSwim`, `...SwimUnderwater`, `CameraControlAnimatedStick`).
+- Prepare is vtable slot `+0x1F0` (Part I `+0x260`, Part II `+0x220`). The swimming cameras share the strafe camera's Prepare, as
+  in Part I; so do balance, off balance and knocked down (and free rope in `u4.exe`; `tll.exe`'s has its own, `exe+0x739540`).
+  `CameraControlAnimatedStick` doesn't override Prepare (`u4.exe` slot `+0x1F0` = the base class's `exe+0x283530`): its stick
+  turn is elsewhere, not found yet.
+
+  | | `u4.exe` | `tll.exe` |
+  |---|---|---|
+  | `CameraControlStrafe` vtable, Prepare | `0x2846C60`, `0x72C420` | `0x298E820`, `0x7783B0` |
+  | swim: surface, underwater, base | `0x2847E68`, `0x28481B8`, `0x2848508` | `0x298F0E0`, `0x298F440`, `0x298ED80` |
+  | `CameraControlZoom` vtable, Prepare | `0x284ACB0`, `0x74A5D0` | `0x2992170`, `0x797C40` |
+  | `CameraControlAnimatedStick` vtable | `0x283BB80` | `0x29826E0` |
+  | `CameraControlVehicle` vtable | `0x2848F28` | `0x298FE88` |
+  | `CameraManager` vtable | `0x2A060C0` | `0x2B5C228` |
+  | manager handle (`CameraManager::Get`) | `0x68AF530` (`0x1AF6F50`) | `0x697AD50` (`0x1C06420`) |
+  | `GetCurrentCameraIncludingOverride` | `0x1AFDC00` | `0x1C0D610` |
+
+- CameraManager: Part II's circular list, at another offset: head node `[manager+0x100]` (Part II `+0x108`), next `+0x8`,
+  the camera's handle `+0x10` and generation `+0x18`, the object `[handle+0x8]`. Object generation `+0xBC` (Part II `+0x94`),
+  state `+0x1B0` (Part II `+0x2E8`); the current camera is the first whose state is neither 1 nor 4, as in Part II. The walk
+  also skips a handle whose byte `+0x24` is set (not in Gyro4All's walk). `CameraManager::Get(screen)` checks the index
+  below 2 (`kNumScreens`), then reads the 16-byte handle at `table + screen*16` and the object's generation at `+0xBC`.
+  `GetCurrentCamera(bool)` (`u4.exe` `0x1AFDAA0`) skips states 1, 3 and 4 unless its argument is set.
+- Strafe Prepare is not Part II's shape: one 0x216F-byte function with most of the update inlined (Part II's delegates to
+  smaller ones). Fields it touches near the start: `+0x1C10` (a scaled float), `+0x1CF1`, `+0x1D20`, `+0x1D30`, `+0x1DC0`,
+  `+0x1DD0`, `+0x1EE1`. The yaw lanes, pitch curves, accumulator, the zoom camera's directions and limits, the timer and
+  the FOV fields are not identified yet: next, a read-only memory recording in play (as for Part II), then a write test.
+- Support so far: the NaughtyDog module detects the four exes; with no layout for them it logs "unknown camera layout" and
+  asks for the stick fallback, as for `tlou-ii-l.exe`. The game window's class (the pump fallback, `T1X` in Part I) is not
+  known.
+- Read-only recording in play (`u4.exe`, `tools/naughtyDog/ndlive.py`, ~60 Hz, 160 s, phases marked with F8, no Gyro4All):
+  the live manager and list walk match the static layout (current camera `CameraControlZoom` while aiming, a
+  `CameraControlStrafe` on foot). In the strafe camera: view direction (unit vector) `+0x1BA0`, copy `+0x1C40`; the yaw is
+  not stored in degrees or radians anywhere in the first 0x4000 bytes: a horizontal unit vector at `+0x2F0` (x) / `+0x2F8` (z)
+  follows the heading exactly (sin and cos, correlation > 0.999), with a copy at `+0x300`. Pitch: a 0..1 accumulator `+0x854`
+  (equal copies `+0x4C0`, `+0x4CC`) maps monotonically to the displayed pitch, 0 = 47.4 up, 0.35 = 8.5 up, 0.58 = 21.7 down, 0.85 = 52.7 down
+  (as Part I's `+0xB78` through its curves); the curves themselves are not identified yet. The stick moved the view only
+  in short bursts in this take (much of it a still camera), so the zoom camera's fields still need a take of their own.
+  Write test (`ndlive.py write-test`, from outside the process, 1 degree per write at ~120 writes/s for 1.5 s): turning the
+  `+0x2F0`/`+0x2F8` vector (and `+0x300`) turned the view, +138 degrees of heading then -140 back (the game keeps the
+  written yaw: the yaw vector is the state). The pitch accumulator `+0x854` (+-0.004 per write) left the view's pitch
+  unchanged (-5.3 both ways): it is a value the update derives, not the state; the pitch source is still to find
+  (`+0x4C0` / `+0x4CC` next).
+  Second write test, same method: `+0x4C0` alone left the view; `+0x4CC` alone turned it, -5.3 to -52.8 (value up = view
+  down, the test stops at 0.85) and back up to 29.5 (at 0); all three together the same. So `+0x4CC` is the pitch
+  accumulator the game keeps (0..1 through the strafe curves; the top was 29.5 up here against 47.4 in the recording:
+  the curves depend on the camera settings in use). Both axes of the U4 strafe camera now turn from memory; the next
+  steps are the curves (to turn pitch in degrees), the zoom camera, the timer and the FOV.
+- Zoom recording (read-only, aiming with the stick in four directions): the aiming `CameraControlZoom` object is new for
+  each aim. Candidates for its view: two equal unit vectors after a position, `+0x3E0` (position `+0x3D0`) and `+0x440`
+  (position `+0x430`), within 0.06 degrees of each other, and a third at `+0x750`, 0.06 degrees from them (weapon sway?);
+  their heading and pitch follow the stick (pitch seen -85..85).
+  Write test while aiming (`ndlive.py zoom-test`, 1 degree of heading per write, ~120/s, 1.5 s each way): `+0x3E0` or
+  `+0x440`, alone or together, didn't move (the game rewrites them); `+0x750` turned the aim, 170.3 to -36.7 (+153) and
+  back to 168.5, and the other two followed it. So `+0x750` is the zoom camera's kept direction and `+0x3E0`/`+0x440` are
+  derived from it.
+  Pitch write test through `+0x750` (heading kept, 1 degree per write, the test stops at 80.2 degrees): up went from -0.7 to
+  80.2 and the game kept it, so it doesn't bring a written pitch back to its stick limit (Part I's 65 up): Gyro4All must
+  stop at the limits itself, as in Part I. The way down ended at heading 0.0 / pitch -11.0, not a turn of the same vector
+  (the aim may have ended, or the game replaced the direction).
+  Repeated within +-40 degrees, same camera throughout: -12.5 to 40.1 up, then -40.1, 40.1, -40.1, heading unchanged (178.8)
+  in all four. Pitch through `+0x750` works both ways. The zoom camera's pitch limits are not found yet.
+- FOV (`u4.exe`, from the recordings and a live read): the manager's `+0x1E0` (copy `+0x230`) is the only degrees value in
+  its first 0x4000 bytes: 73.733 on foot, 54.00 aiming, the same offset as Part I's displayed horizontal FOV. Unlike
+  Part I, no projection scales anywhere in those bytes (none proportional to 1/tan(FOV/2), horizontal or vertical), so
+  whether it is horizontal is not proven (73.74 = 2*atan(0.75)).
+- Strafe pitch curves (`u4.exe`): not two 7-point 2D arrays inside the camera as in Part I and II (no offset reproduces the
+  recorded pitch). Strafe Prepare (`exe+0x72D8BC`..`+0x72D911`) does: delta = `exe+0x723560`(this+`0x3A0`, t = `+0x4C0`,
+  stick degrees), t = `+0x4CC` + delta, then, unless byte `+0x1EE1` is set, `exe+0x723600`(this+`0x3A0`, t); stores t in
+  `+0x4C0` and `+0x4CC`. `exe+0x723560` returns degrees / `exe+0x7233B0`(curves, t) (0 when that is 0): the derivative of
+  `exe+0x723310`(curves, t), which evaluates two splines at t (`exe+0x1EE0260` and `exe+0x1EDFEC0`, 3D points), and
+  returns atan2 of their difference's height over its horizontal length: the pitch, in radians (it tail-calls atan2f). `exe+0x7235C0` solves t for a pitch
+  (20 steps of `exe+0x722D60`). So the curves are an object at strafe `+0x3A0`, and the game's own stick path turns
+  degrees into t: Gyro4All can call `exe+0x723560` from inside the strafe Prepare hook (game thread) instead of
+  evaluating the curves itself. Sign and clamp (what `exe+0x723600` does) not checked.
+- Timer (static): strafe and zoom Prepare both read `[exe+0x3644748]`, the strafe camera at `+0x290` (or `+0x1B0` with byte
+  `+0x1EE1` set) then `+0x28`, the zoom camera directly at `+0x2B8`: an int64 tick delta times a float scale, as Part I's
+  `+0x2E0`. Zero in pause not checked (the game was closed).
+- Layout `kUncharted4` (`u4.exe` only) in `naughty_dog_camera.hpp`: the list head (`list_head` +0x100) and timer ticks
+  (`timer_ticks` +0x2B8) are Layout fields now; `pitch_at` (`exe+0x723310`, its first 24 bytes checked with the Prepare
+  functions') marks UNCHARTED's way: the strafe yaw turns the heading at `+0x2F0` (and its copy `+0x300`), the strafe pitch
+  is the accumulator t (`+0x4CC`, copy `+0x4C0`) found by bisection on the game's own `pitch_at(this+0x3A0, t)` over 0..1
+  (`invert_pitch`), the zoom camera turns its one direction `+0x750` (limits: the 85 degrees default). The scene's pitch
+  limits are pitch_at(1) and pitch_at(0). No zoom compensation (no projection found), no hint gate, no animated or auto
+  camera. Unit tests: the list at +0x100, `invert_pitch`, `turn_heading`, `turn_direction` (2206 checks pass). Not run
+  in game yet: the heading's turn direction (assumed the zoom camera's, as in Part I), calling `pitch_at` from the hook,
+  the pause gate. `tll.exe` keeps the stick fallback.
+- Install note: the game folder may already have another mod's `winmm.dll` (an ASI loader, for `.asi` mods): Gyro4All then
+  goes in as `version.dll` (`PROXY=version.dll`); `u4.exe` imports both.
+- First run in game (`u4.exe`): layout verified, both hooks installed, calling `pitch_at` from the strafe Prepare hook ran
+  without a crash, the zoom camera's turn of `+0x750` worked, and the pause gate held (gate=paused). The strafe camera
+  turned its pitch far too fast and its yaw barely: `pitch_at` returns radians, read as degrees, so each gyro degree moved
+  the accumulator by about 57 degrees of pitch. Fixed: `pitch_at` divides by `kRad`. Free yaw to be checked again after it.
+- With the gyro on, the right stick turned the strafe camera at a steady ~35 degrees/s against up to ~300 without it.
+  Recording (stick right, gyro off then on): `+0x300` is not a copy of the heading `+0x2F0` but the heading the stick
+  aims at, which `+0x2F0` follows (up to 43 degrees ahead while the stick is held); `exe+0x735830` turns `+0x2F0`, `+0x300`
+  and `+0x310` by one quaternion. Gyro4All copied the heading over `+0x300` each frame, which dropped the lead. Fixed:
+  `+0x300` is turned by the gyro's yaw on its own. The accumulator's `+0x4C0` / `+0x4CC` (and `+0x854`) stay copies while
+  the stick pitches.
+- Rope (hanging and swinging): the current camera is `CameraControlSpline` (vtable `exe+0x2A62370`), with no gyro
+  (gate "no fresh native camera"). Recording and write tests: `+0x378` is the stick's yaw offset in degrees (stick right
+  makes it negative; raising it turns the view left), `+0x37C` its pitch offset in degrees (raising it looks down); both
+  keep what is written. `+0x368` / `+0x36C` move with the stick but fall back to 0 (velocities?). No limits next to them.
+  Its Prepare slot (`+0x1F0`) is a `ret 0` stub; its functions near its strings (`GetDesiredValues` `exe+0x1E75180`,
+  slot `+0x200` `exe+0x1E760A0`, `CameraStart` `exe+0x1E73DD1`) don't address `+0x378` directly. Slot `+0x200`
+  (`exe+0x1E760A0`, three arguments: rcx, rdx, r8; r9's home holds rbx) passes `this+0x360` to `exe+0x1E38B50`, so the
+  offsets are that helper's `+0x18` / `+0x1C`. Implemented: `Mode::spline`, that function hooked (first 24 bytes and the
+  vtable slot checked), the gyro's turn added to both offsets before it runs (yaw right lowers `+0x378`, up lowers
+  `+0x37C`, the pitch offset stopped at 70 degrees by Gyro4All). Turns in play.
+- Plank (walking in balance): the current camera is `CameraControlBalance` (vtable `exe+0x283BE90`), whose Prepare slot
+  is the strafe camera's (`exe+0x72C420`): a strafe subclass, same fields (live: horizontal heading `+0x2F0`, t 0.564 at
+  `+0x4CC`). Implemented as `Mode::free`. Turns in play.
+- All `CameraControl*` classes in `u4.exe` (RTTI) by their Prepare slot (`+0x1F0`): the strafe camera's (`exe+0x72C420`)
+  in Strafe, the three swim classes, Balance, OffBalance, FreeRope, KnockedDown and Stick (a base class); the zoom
+  camera's (`exe+0x74A5D0`) only in Zoom. Balance, OffBalance, FreeRope and KnockedDown go in `strafe_like_vtables`
+  (`Mode::free`); only Balance was seen in play. Own Prepare functions (each needs its own fields): AnimatedAdjusted
+  `exe+0x6C1AC0`, Cover `0x6D4890`, Edge `0x6DADA0`, Evade `0x6DEDB0`, FixedLookAround `0x6E2710`, Follow `0x6F17C0`,
+  Melee/MeleeOverride `0x6FD550`, Snorricam `0x708BD0`, StrafeMelee `0x715F30`, Vehicle `0x73EB40`. The empty stub
+  (`exe+0x283530`) in the rest, Spline included (its update is slot `+0x200`).
+- Ledge (hanging): `CameraControlEdge` (vtable `exe+0x283E828`, Prepare `exe+0x6DADA0`). Recording: the strafe camera's
+  horizontal heading at `+0x2F0` (and `+0x300`) turns with the stick right/left, the accumulator `+0x4C0` / `+0x4CC` /
+  `+0x854` (0..1) with up/down. Its Prepare doesn't call the strafe one directly (first call `exe+0x726EC0`).
+  Implemented: that Prepare hooked as `Mode::free` (code and vtable slot checked), the strafe camera's writes (curves at
+  `+0x3A0` assumed). Turns in play.
+- Climbing from a ledge to a plank: `ndlive.py watch` (the camera list on each change) shows Edge, Strafe, then
+  `CameraControlFixed` current until a stick moves, then Balance. The fixed camera has no angles to turn: no gyro there,
+  by design (the stick ends it). Left as is.
+- `CameraControlAnimatedStick` (vtable `exe+0x283BB80`; an animation whose view the stick turns a little): recording,
+  the same block as Part II's at `+0xA08`: yaw, pitch in degrees, then yaw max/min and pitch max/min (20, -20, 20, -20);
+  the stick right lowers the yaw, up raises the pitch (both the other way from Part II's, whose camera was upside down).
+  Its Prepare slot is the empty stub. Slot `+0x1C8` (`exe+0x6C5F90`) clamps `+0xA08` to its limits but runs once, as the
+  camera starts (hooked there, a counter of the other cameras' updates stayed at 1). The per-frame update is slot `+0x200`
+  (`exe+0x1B05290`, shared by the animated classes, as the rope camera's slot `+0x200` is its own), which calls the stick's
+  turn through slot `+0x2A8` (`exe+0x6C61B0` in AnimatedStick). Implemented: `Mode::animated` with `animated_slot` 0x200
+  and `animated_sign` -1 (since replaced, below; the hook passes three arguments on, Part II's two-argument Prepare included; the other animated
+  classes that share the function are not turned: their class gives no mode). The status line counts those updates
+  (`other=`).
+- That fixed sign turned the pitch the wrong way in another scene (the character lying on the ground). The angles are
+  applied by `exe+0x6C43C0` on the block at camera `+0x9A0`; its byte `+0x1F8` (camera `+0xB98`) picks how. 1 (the recording
+  above): about the axes of the frame at `+0xAA0` (its position at `+0xA90`), positive yaw left, positive pitch up. 0 (the
+  character lying down): the camera orbits its pivot in its own frame, positive yaw left, positive pitch down. Checked
+  against the shown view `+0x1E0` relative to that frame: byte 0, angles -12.57 / 6.46 gave 12.6 right and 6.3 down; byte 1,
+  the shown pitch rose with the angle. Part II's same two ways are its byte `+0xDC1`; there a stick pointer must be set too, here
+  the code tests the byte alone. `animated_sign` replaced by Part II's `AnimatedAxes` (`animated_frame` 0xAA0,
+  `animated_view` 0x1E0, `animated_around` 0xB98). In game (lying on the ground) the view follows the pad.
+- Hints in `u4.exe` (the game turns the camera to a place): a `CameraControlZoom` whose kind, `+0x6F8`, is 0x1C (Part II's
+  kind is `+0x9A0`, hint 12). Recorded for two hints, constant for the camera's whole life; aiming a weapon from cover was
+  kind 4. Its Prepare takes a target position for that kind (`exe+0x74B563`), and slot code at `exe+0x747190` returns whether
+  the kind is 0x1C. The gyro turned this camera away from the place. No equivalent of Part II's stick-ignored byte (`+0xB52`)
+  found: the 0/1 bytes that change in both hints (`+0x490`, `+0x4D8`, `+0x5A24`, `+0x5A50`) don't follow the hint. The kind
+  alone sets the gate "the game shows a hint" (`zoom_kind` 0x6F8, `hint_kind` 0x1C, `stick_ignored` 0); the gyro is back as
+  soon as the next camera is the current one. In game the view stays on the place.
+- **The Lost Legacy (`tll.exe`): layout `kLostLegacy`** (2026-12-24). Same classes and code as `u4.exe`; the offsets come from
+  aligning the instructions of the same functions in both exes and reading each displacement's counterpart. The cameras'
+  common part is 0x40 larger: heading `+0x330` (copy `+0x340`), curves `+0x3E0`, accumulator `+0x50C` (copy `+0x500`), view
+  direction `+0x1C00` (copy `+0x1CA0`; found in the running strafe camera, 0.35 degrees from the view. The code alignment gave
+  `+0x1E00`, another object's field: every strafe snapshot was rejected, "camera direction unreadable"); zoom direction `+0x7F0`, kind `+0x798` (0x1C = hint, getter `exe+0x794680`); animated turn `+0xA48`,
+  frame `+0xAE0`, byte `+0xBD8`; cover pitch `+0x4C0`, heading `+0x4D0`; phone: player `+0x2008`, handle table
+  `exe+0x3EEBE80`, the controller's limits still `+0x1F0`. Unchanged: generation, state, list head, view `+0x1E0`, camera
+  `+0x128`, ticks `+0x2B8` (timer `exe+0x37E0250`). `pitch_at` `exe+0x76E7D0`. Rope turn `+0x3B8` is inferred: no direct
+  reference to it found in either exe, its neighbours all move by 0x40. Free rope has its own Prepare here
+  (`exe+0x739540`), which calls the strafe camera's. The camera list walk was read in the running game.
+- Starting The Lost Legacy from UNCHARTED 4's menu left it without gyro: `u4.exe` seems to start `tll.exe` itself (it closed as
+  `tll.exe` started, whose parent process was gone), and the
+  session stayed with `u4.exe` because it had already turned a camera, so the proxy in `tll.exe` stayed a plain one (no log of
+  its own). `Engine::starts_other_game`: a game of the collection that this one starts gets the session at any time. 2258
+  checks pass. In game the hand-over works both ways. With the corrected
+  direction the cameras turn in game (69720 turns, none dropped or partial; free, cover and aim; the hint gate came on).
+- Zoom compensation for both games: the manager's displayed FOV `+0x1E0` (copy `+0x230`) is at the same offset in `tll.exe`
+  (73.73 on foot), and each camera keeps its own FOV at `+0x210` in both exes: strafe and edge 73.7, free rope 82, rope and
+  cover 75, zoom 65 from cover and 55.5 for a hint. Taken as horizontal (73.74 = 2*atan(0.75)); no projection scales to prove
+  it or to give the aspect, so the vertical FOV uses the game window's (`window_fov`). Reference: the free camera's own FOV
+  (`free_nominal_fov` 0x210, no global scale) while the displayed one agrees with it, kept across aims (`ZoomReference`).
+  In game (`tll.exe`): 65.0 aimed against 73.73 free, gyro x0.849; back to x1.000 on foot; aspect 1.7778.
+- The reference stuck on a wrong FOV (`tll.exe`): the first strafe camera after a scene had 95.06 for a tenth of a second; it
+  was learned, and then the usual 73.73, under 80% of it, was refused as a zoom for 84 s, the gyro too slow meanwhile, aiming
+  or not. A strafe at 65 beside a cover aim and the free rope's 82 also became the reference for 0.5 to 6 s.
+  `ZoomReference` (shared with The Last of Us) now learns a FOV only once it has stayed the same: 0.5 s for the first, 5 s
+  to replace it, 20 s when under 80% of it. Replaces "a strafe FOV under 80% never replaces it" (below). 2270 checks pass.
+  In game (`tll.exe`): 73.73 learned at once and kept through every aim (54.35). A camera at 82 held 50 s became the
+  reference after 5 s, and on foot again the gyro stayed at x0.841 for 6 s until 73.73 replaced it.
+  Merged with main (1.18.0), `tll.exe`: the same, 73.73 kept through three aims (54.1), 4900 turns, none dropped.
+  `tlou-ii.exe`, same build: 77.43 kept through three aims (50.1 to 50.4), 2473 turns, none dropped.
+- The in-game phone camera (the character takes photos): `CameraControlAnimatedPhotographMode` (vtable `exe+0x283B488`; per-
+  frame update the shared `exe+0x1B05290`, its stick slot `+0x2A8` `exe+0x6C2360`). A recording of the camera object's first
+  0x4000 bytes with the stick right/left/up/down found no stick-driven angle: a running timer at `+0x964` (degrees that
+  wrap), values written once as the camera starts, and the object replaced twice during the recording. The stick's state
+  is likely elsewhere (the phone or the player): read `exe+0x6C2360` next. No gyro there yet.
+- The phone camera's angles: `exe+0x6C2360` is not the stick (it turns the given quaternion by a fixed angle, after a
+  call through the player's `+0x1DA8`). Its vtable differs from its base (`exe+0x283B7E0`) only in slots `+0x1C8`, `+0x228`
+  and `+0x2A8`: no stick logic of its own. The player comes from the camera's int `+0x128`, an index into the handle table
+  `exe+0x3D4C4E0` (16 bytes each: handle, generation; object at `[handle+8]`, generation at `+0xBC`). A recording of the
+  `Player` and of `[Player+0x1DA8]`, a `PlayerPhotographController` (vtable `exe+0x28E5E18`), found the angles in that
+  controller, in degrees: limits at `+0x1F0` (yaw -45, 45, pitch -35, 35), shown yaw/pitch at `+0x208/+0x20C`, target yaw/pitch
+  at `+0x210/+0x214` (stick right raises the yaw, stick up lowers the pitch), their speeds at `+0x218/+0x21C`. Write test:
+  a write to the target turns the view and holds, the shown angles following it within half a second; a write to the
+  shown yaw alone is pulled back to the target. Implemented: `Mode::photo`, through the animated update's hook (the mode
+  from the camera's vtable), the gyro added to the target within the limits (`turn_photo`); the hooks log line says
+  `phone=`. Turns in play (yaw and pitch).
+- In cover: `CameraControlCover` (vtable `exe+0x283DA28`), a class of its own (not the strafe camera's base), its own
+  Prepare `exe+0x6D4890` (reads and writes `+0x490` and `+0x4A0`, reads `+0x480`; first bytes `4C 8B DC 55 53 57 41 57`).
+  Aiming with L2 leaves cover (strafe and zoom cameras); blind fire with R2 stays in it. The camera object moves to a new
+  address every few frames in play (two dozen while the stick turned it), its fields kept: a write from outside the
+  game's update can land on the old address. Recording: the heading as a horizontal direction at `+0x490` (x, y, z, w)
+  follows the heading the stick aims at `+0x4A0` (as the strafe camera's `+0x2F0`/`+0x300`), their turn speed at
+  `+0x4B0`; the stick's yaw stops after an arc of about 218 degrees (limits not found in the object). Pitch in degrees:
+  shown `+0x480`, target `+0x484` (stick up raises it; stopped at 35 up and -72 down; 35 also at `+0x34C`), its speed
+  at `+0x4C0`. Write test: turning both headings turns the view and holds; the target pitch turns it and holds; a target
+  of 80 is clamped to 35 by the game. Implemented: `Mode::cover`, its Prepare hooked, both headings turned by the gyro's
+  yaw (`turn_heading`) and the gyro's pitch added to the target (`turn_cover_pitch`, within ±89: the game clamps it);
+  the hooks log line says `cover=`. Turns in play.
+- Melee fights: `CameraControlStrafeMelee` (vtable `exe+0x28468F0`). Its own Prepare (`exe+0x715F30`) ends by calling the
+  strafe camera's Prepare (`exe+0x72C420`) on itself, so the strafe hook already runs for it; in play its object has a
+  valid heading at `+0x2F0`, target heading at `+0x300` and pitch accumulator at `+0x4CC` (copied to `+0x4C0`; `+0x854`
+  stays 0). Added to `strafe_like_vtables`. Not run in game yet.
+
+## 2026-12-20: The Last of Us Part II (Naughty Dog engine): the cameras
+
+- **Status (2026-12-24, 1.18.0): works in game**, zoom compensation included. The cameras not met in play yet are listed below.
+- `tlou-ii.exe`, Steam build 19297819 (PE timestamp `0x687DF976`, image size `0x9A68000`), not encrypted. Found by comparing
+  its code with Part I's (same class names, same function shapes), with the game closed, then checked in a 90 s read-only
+  memory recording in play (no Gyro4All writes).
+- Prepare is vtable slot `+0x220` (Part I `+0x260`). `CameraControlStrafe` vtable `exe+0x2C17EB8`, Prepare `exe+0x81ECC0`, shared
+  with the swimming cameras (`exe+0x2C18A70`, `+0x2C18EC0`, `+0x2C19320`), balance `+0x2C0BCA8`, free rope `+0x2C10538`, stick
+  `+0x2C11158`, knocked down `+0x2C11848` and off balance `+0x2C16800`. `CameraControlZoom` `exe+0x2C1B900`, Prepare `exe+0x83FAE0`.
+  `CameraControlAnimatedStick` `exe+0x2C0B708`, Prepare `exe+0x7E1C00`. `CameraControlVehicle` `exe+0x2C1A6F0`, Prepare `exe+0x831530`.
+- Strafe: yaw block `+0x1C40`; curves `+0x1CF0` (eye at its `+0x10`, target at `+0x50`), applied pitch, low and high `+0x1DA8`, `+0x1DAC`,
+  `+0x1DB0`, accumulator `+0x2710`, view direction `+0x1BD0`. The target is a cubic only with the byte `+0x68` of the curve's
+  first pointer set; else it is two straight lines through points 0, 3 and 6. Part I has the same switch. In play the byte
+  was 1, and the cubic curve gave the displayed pitch exactly (median error 0, 99% within 0.05 degrees; the linear form was
+  up to 1.6 degrees off). The displayed yaw is 180 minus the first yaw lane, as in Part I (median error 0). Curve range seen:
+  67.9 up to 72.8 down; one other strafe camera, 21.1 up to 13.5 down. Nominal FOV `+0x2128` = `+0x1E38` = 73.74, global scale 1.05,
+  displayed 77.43.
+- Zoom: directions `+0xAA0` and `+0xAB0`, blend `+0xAC0`, output direction `+0xAE0`, kind `+0x9A0` (12 = hint), stick ignored `+0xB52`.
+  Pitch limits (getter `exe+0xAEC200`, the same offsets in its stick block at `+0x5C0`): override `+0x68C`, up `+0x910`
+  (valid `+0x914`), down `+0x918` (valid `+0x91C`). In play: blend 0 throughout, the output direction equal to the displayed view,
+  the first direction within 0.4 degrees of it (weapon sway, as in Part I); no override (-1), up 65 and down 85, both valid,
+  and the aimed view stopped at exactly 65 up and 85 down. Kind 0 and flag 0 in ordinary aims. Displayed FOV 55 aiming, 50
+  and 65 in others. While aiming starts or ends, a strafe and a zoom camera are both in state 2.
+- Animated stick: angles `+0xEC0`, limits `+0xEC8`. Seen in play in an animated scene (not only the rope): state 2, FOV 75, limits
+  yaw 24 / -24, pitch 4 / -9; the gyro turned it (about 250 native turns, none dropped) up to the pitch limit.
+  The gyro went the wrong way there (the character lying on the ground): which way each angle moves the view depends on the
+  scene. The angles turn a frame (orientation `+0xF50`) about its up and side axes, by `exe+0x7DF030`; with the view (`+0xDB0`)
+  upright in it, positive yaw looks left and positive pitch up; rolled 180 degrees in it (the rope), right and down. With a
+  stick block (`+0xD40` set) and byte `+0xDC1` = 0 they turn the view in its own frame: left and down. The game's stick step
+  (`exe+0x7E38B0`) subtracts the stick from the yaw and picks the pitch's sign from the same byte and poses. Gyro4All now
+  takes both directions from the two orientations (`AnimatedAxes`): compared with `exe+0x7DF030` run offline on 4000 random
+  poses (8000 turns), every direction agreed. In game (the character lying on the ground) the view follows the pad. Part I keeps the rope's fixed directions (its frame's offset is not known).
+- CameraManager (vtable `exe+0x2F1A018`): generation-checked handle at `exe+0x92B6C10`. Not a stack of indices as in Part I
+  but a circular list: head node `[manager+0x108]`, next node `+0x8`, the camera's handle `+0x10`, its generation `+0x18`. Object
+  generation `+0x94`, state `+0x2E8`; the current camera is the first one whose state is neither 1 nor 4
+  (`GetCurrentCameraIncludingOverride`, `exe+0x1B20190`).
+- FOV: displayed horizontal, in degrees, manager `+0x160` (its render camera starts at `+0x130`); projection scale X `+0x1F0` and
+  Y `+0x204` (both exact against that FOV in every sample, 16:9), forward `+0x190`; strafe's own `+0x1E38` times the global scale
+  `exe+0x382D7B0`; its settings' `+0x2128`. Frame time: `[exe+0x4250BB8]+0x2E0` (0 in pause, read so).
+- Support: the Naughty Dog module now keeps each game's addresses in a `Layout` (`kPart1`, `kPart2` in `naughty_dog_camera.hpp`),
+  picked by the exe's name and checked against its code (the three updates' first bytes, the vtable slots, the FOV getters)
+  before any hook. `active_camera` walks Part II's list (at most 64 nodes) and Part I's stack as before; the free, aim, swim and
+  rope cameras are turned with Part I's code. `tlou-ii-l.exe` is detected but has no layout (stick fallback). Unit tests cover
+  the list. Vehicles get no gyro, as in Part I.
+- In game (DualSense, Steam Input off for the pad): hooks free=1 aim=1 animated=1, FOV layout verified; the free camera turned
+  by the gyro (60k native turns, none dropped or partial, 99% of updates turned), the zoom camera aimed (FOV 77.43 to 55.06
+  and back, zoom compensation from the displayed FOV). `rejected` counts the shared strafe update called for cameras not on
+  screen (balance, rope, knocked down). Not yet seen with the gyro: hints, swimming, diving, the rope camera, the scope.
+- No gyro near doors (the stick still turned): the game puts `CameraControlStrafeAutoGenerated` (vtable `exe+0x2FBF3E8`,
+  Prepare `exe+0x1FC8E70`, object `0x2040` bytes, constructor `exe+0x1FD8D40`, factory `exe+0x1FD9910` registered with its name
+  at `exe+0x256D40`) at the top of the list in state 2, above the strafe camera; `active_camera` returned none ("not the
+  active control"). Its constructor calls `CameraControlStrafeBase`'s (`exe+0x814200`, vtable `exe+0x2C17A78`), as the strafe
+  camera's does, so the yaw lanes `+0x1C40`, curves `+0x1CF0`, applied pitch `+0x1DA8` and direction `+0x1BD0` are shared; the
+  accumulator `+0x2710` and the configured FOV `+0x2128` are the strafe camera's own (past its end). Its Prepare turns the
+  yaw lanes with the strafe camera's function (`exe+0x1FCFDC0`) and passes `+0x1DA8` through the world pitch limit
+  (`exe+0x1ED6560`). Gyro4All hooks it (`Mode::strafe_auto`): yaw as the strafe camera, pitch written to `+0x1DA8`, no
+  configured FOV read (the zoom reference learnt from the strafe camera stays).
+- Gyro pitch undone while riding (worst at a gallop): the strafe camera pulls its accumulator `+0x2710` back to rest (seen
+  0.54) while the smoothed stick pitch `+0x1DBC` is idle (`|x| <= 0.01`, `exe+0x8215DF`); rate from `exe+0x1FC7D70`, new value
+  from `exe+0x1ED7110`. `+0x1DD8` (a last-input time read by that rate) stayed at its "never" value while the stick moved.
+  Gyro4All now writes back after the update the accumulator it wrote before it, when the stick was idle and the value is
+  within `+0x1DAC`..`+0x1DB0` (Part II only: `free_stick`; Part I's equivalent not checked). Counted in the status line
+  ("pitch kept from recentring").
+- That alone didn't free the pitch on horseback: there `[+0x2960]` is 3 and `+0x297A` 0 (the stick sets it to 1), and the
+  strafe update eases the applied pitch `+0x1DA8` towards the accumulator through `exe+0x37EE30` (`exe+0x81F41C`), so slowly
+  that the view stayed around 0.3-0.45 while the accumulator followed the gyro from 0 to 0.7. On foot `+0x2960` is -1 and
+  the applied pitch equals the accumulator. Gyro4All now writes its pitch to both after the update (same conditions).
+- All camera classes of the exe, read statically (each `CameraControl*` name string -> its registration -> factory -> vtable),
+  and which read the right stick: the stick is at `info+0x54` of the update's argument, read through `exe+0x1FC4F90` (x) and
+  `exe+0x1FC4FE0` / `exe+0x1FC4DC0` (y). Their callers give the cameras the stick turns; none of these seen in play:
+  - Turned since as the strafe camera (`strafe_like_vtables`; its fields and its update `exe+0x81ECC0`, already hooked; their
+    vtables differ from its in two to six slots), not tested in game: Balance `exe+0x2C0BCA8`, FreeRope `+0x2C10538`, Stick `+0x2C11158`, KnockedDown `+0x2C11848`, OffBalance
+    `+0x2C16800`, Evade `+0x2C0DFB8` (its Prepare `+0x7EA270` only jumps to `+0x81ECC0`).
+  - Not programmed (nor the ones below): Vehicle `exe+0x2C1A6F0` (Prepare `+0x831530`), Follow `exe+0x2C0F790` (Prepare `+0x7F6790`, slots `+0x248`, `+0x430`, `+0x448`):
+    own code, angles not identified.
+  - A shared "look around" helper, `exe+0x1F005F0` (stick step `+0x1F01060`, two floats at its `+0x18` / `+0x1C`): Animated
+    `exe+0x2C0A1F0`, AnimatedOverride `+0x2F39680` and AnimatedAdjusted `+0x2C0A570` (helper at camera `+0x410`), Fixed `+0x2C0ED98`
+    and FixedLookAround `+0x2C0F110` (`+0x3A0`), Spline `+0x2FAFE60` (`+0x420`).
+  - AnimatedStickPan `exe+0x2C0B0A8` (slot `+0x378`, `exe+0x7DE870`), CameraLookAround `exe+0x2C11EF0` (slot `+0x248`, angles likely
+    `+0x3F0` / `+0x3F4`), Snorricam `exe+0x2C17010` (slot `+0x248`, `exe+0x813480`).
+  - No stick read found in their own functions: BruteThrow, Cinema, CinemaFixed, CinemaFollow, the death cameras, Pivot,
+    SemiFixed, Manual, Rewind, ScreenShot, ModelViewer, AnimatedPhotographMode (UNCHARTED 4's phone camera has its angles
+    outside the camera, so this one may too).
+
+## 2026-12-19: The Last of Us Part I (Naughty Dog engine, Steam build 18995818)
+
+- **Status (2026-12-24): works in game**, zoom compensation included. Last run with 1.17.0 (2026-12-20): the later change to the
+  shared `ZoomReference` (a FOV must be held to be learned) has only run in the other three Naughty Dog games.
+- Tested the x64 `tlou-i.exe` version 1.1.4.0 with `version.dll` beside the executable (PE timestamp
+  `0x685BEBE1`, image size `0x8451000`). Its T1X message pump is too infrequent for reliable
+  GyroLib updates; a single owner worker wakes on Present or a 16 ms timeout. Camera writes run
+  within the relevant native camera updates. The upstream module validates the camera signatures
+  and vtables on its first frame and requests stick fallback if the layout is unsupported.
+- The active CameraManager is resolved from the generation-checked handle at `exe+0x4729AA8`
+  (vtable `exe+0x29F3660`). Stack head `+0x188`, entries `+0x190`, stride `0x38`; previous/parent
+  chain `+0x32/+0x34`, object generation `+0x98`, type bits via `+0x50` and index
+  `exe+0x48062A8`, active state `+0x2B8` = 2. Unrecognized active overrides are rejected.
+- Free view: `CameraControlStrafe` (vtable `exe+0x2D2F290`, Prepare `exe+0x16B2B4C`).
+  Four yaw lanes at `+0x3D0..+0x3DC`; the pitch accumulator `+0xB78` is mapped through the
+  eye/target Bezier curves at `+0x498/+0x4D8` and native bounds `+0x52C/+0x530`.
+  Aim: `CameraControlZoom` (vtable `exe+0x2D316D0`, Prepare `exe+0x16CED88`).
+  Rotate the two directions at `+0x9A0/+0x9B0` together, preserving their fourth components
+  and blend at `+0x9C0`. Its pitch limits, read from the code (the stick's turn `exe+0x18244C4`, check `exe+0x10CDAB0`,
+  getter `exe+0x1825544`): override for both at `+0x60C` when not negative, else up `+0x890` (valid byte `+0x894`) and
+  down `+0x898` (`+0x89C`), copied through the globals `exe+0x5E8B52C` / `exe+0x5E8B528` from the
+  camera's `+0xAE8` / `+0xAEC`. Read in play while aiming: 65 up, 85 down, no override (-1); the globals differ in menus.
+  The game checks them only while the stick moves, and then brings a view beyond them back, so the gyro stops there, and
+  at 85 degrees at most. The gyro's stop itself is not tested in game yet.
+- Rifle with a telescopic sight (memory read in play, without Gyro4All): the same `CameraControlZoom`, blend `+0x9C0` = 1,
+  displayed FOV 28.07 degrees horizontal (16.01 vertical, the projection agrees) against 77.25 free, same limits (65 up, 85
+  down). Turned with the stick, the stored pitch stopped at 64.6 up and 85.4 down. The gyro in the scope is not tested yet.
+- The gyro stopped answering while the FOV widened after aiming. Recorded in play: for the ~0.75 s blend both controls are
+  active (state 2) and updated, `active_camera` still gives the `CameraControlZoom` on its way out, and only it was turned:
+  the `CameraControlStrafe` kept the yaw from before the aim, so the view (forward vector at manager `+0x210`) went back to
+  it. The stick turns both. Now every updated strafe and zoom control gets the same turn (`TurnLedger`). Works in game (DualSense, Steam Input off).
+- Zoom compensation lost in some zooms without aiming: a `CameraControlStrafe` with its own narrow FOV (56.06 degrees
+  horizontal displayed, for 1 to 4 s, no `CameraControlZoom` updates) became the unzoomed reference, so the gyro went back to
+  x1.0 while zoomed. A strafe FOV under 80% of the learned one no longer replaces it. Strafe cameras also widen, to 90.64
+  for a few seconds, and 77.25 is 85% of that: it must become the reference again. The narrow one is not retested in game.
+- No gyro while swimming or diving: other camera classes, which `active_camera` refused. `CameraControlStrafeSwimBase`,
+  `...SurfaceSwim` and `...SwimUnderwater` (vtables `exe+0x2D30040` read while diving, `+0x2D30458` at the surface, `+0x2D30870` never seen)
+  use Strafe's Prepare and differ from its vtable only in the destructor and a few slots from `+0x370` on (follow point).
+  Read in play while swimming (`+0x2D30458`): same yaw and pitch fields, the curve gives the displayed pitch (-11.80), range
+  23.5 up to 41.9 down, nominal FOV 75. They are turned as the free view now. The diving camera's pitch curve (37.21 up to
+  33.95 down) first rises to 37.76 at 0.047, so the strictly falling check refused it: the gyro now uses the curve from its top
+  on (`curve_top`). Swimming and diving work in game (DualSense over USB, Steam Input off). Balance, free rope and
+  off-balance cameras also use Strafe's Prepare (`exe+0x2D278C0` to `+0x2D2E750`) and still get no gyro.
+- The game has its own gyro aiming for the DualSense (`MENU_GYRO_AIMING`, `gyro-aiming-sensitivity-x/y`), only while aiming. Left
+  on, it adds to Gyro4All's: measured 3.5 degrees of camera per degree of controller while aiming against 2.7 free (2.1
+  expected with the zoom compensation, sensitivities 2.6 and 2.4), so the compensation seems not to work. With it off
+  in the game's options: 2.0 while aiming, as expected.
+- Hints (L3 when the game offers one): a `CameraControlZoom` of kind 12 (`+0x8A0`, FOV 65) turns to the place by itself. Its
+  Prepare (`exe+0x16CEFAB`) zeroes the right stick and keeps `+0xA52` = 1 meanwhile; recorded: set from the second frame to
+  3 s later, cleared as the next `CameraControlStrafe` comes in, 2 s before this camera goes. The gyro is off while it is
+  set (gate "the game shows a hint"). Normal aims: kind 0, flag 0. In game the gate came on for a hint and no turn was queued meanwhile.
+- Hanging upside down from a rope (Bill's Town): `CameraControlAnimatedStick` (vtable `exe+0x2D27520`, Prepare `exe+0x167D980`),
+  an animation's camera turned by the stick within limits. Two angles in degrees at `+0xE60` (yaw, pitch), then yaw max and
+  min, pitch max and min at `+0xE68` (75, -75, 35, -70 there); pose without them `+0xAE0`, view `+0xD10`. They are in the
+  camera's own frame, and that camera is rolled 180 degrees (up is -1): read at 14.86 / 2.17, the view was that much to the
+  world's left and up, so positive yaw is right and positive pitch down on screen. The gyro is added to them before
+  Prepare, in the Default view, without zoom compensation. In game it turns the view; stick and gyro directions agree.
+- Jitter: the gyro frame was woken by Present and its turn taken by the camera update on another thread, out of step: in
+  that scene 16% of the game frames (median of the 2 s windows with a single camera updating; at most 18%) took no turn and
+  the next one two, the same fault as Tomb Raider (2013)'s (2026-11-29). On foot the same count is 0-1%, with single
+  windows up to 22%. The worker's 16 ms timeout also ran
+  updates between frames; 1% of the updates turned without a new sample, and each holds the sensor pacing off for a
+  second (1207 of 1542 frames unpaced, 0 in earlier sessions); whether the timeout caused those isn't measured. Now the
+  first camera update of each game frame asks the worker for the gyro frame and waits for it (4 ms at most), as the
+  Foundation module does; Present and the timeout only run it while no camera updates. Log: `synced`, `late` (waits that
+  ran out). Not tested in game.
+- Turns lost at camera changes (all four Naughty Dog games), found in the code: the gyro frame runs before the camera
+  update that shows a new active camera, so its turn was made for the previous one and dropped. That is one game frame
+  without turn each time aiming starts or ends, and also each time the active camera moves to another address (every few
+  frames in cover, above; once in the 10 s rope recording). Now a turn carries on to the next active camera of the same
+  manager, unless the game holds that one for a hint (`turn_carries`), and `TurnLedger` knows a camera by its generation,
+  not its address. Measured in Part I with 1.18.0 at 60 FPS (DualSense, no Steam Input): in nine 2 s stretches of steady
+  aiming with one camera, 17 of 1080 queued turns were never written (`queued` against `writes`, up to 5 in one stretch,
+  none in four of them), with `drops=0` because the ledger drops them uncounted. With the fix (1.19.0,
+  same setup): 0 of 3954 lost in 33 such stretches, and no 2 s stretch with aim changes wrote fewer turns than were queued
+  (1.18.0 had several). Not tested in Part II or UNCHARTED. Seen in the same session, not in the 1.18.0 one: 60 to 269
+  frames per 30 s "left to GyroLib's burst delivery" with a DualSense at 476 reports/s in as many arrivals, so
+  `SensorPacer` was off about 1 s at a time: one frame with a turn but no new report is enough (`kBurstHoldNs`). Which
+  frames have none isn't known.
+- Aiming starts with one turn missing (Part I; found with `MotionTrace=120` at 60 FPS, which now also writes
+  `Gyro4All\naughtydog-trace.csv`: each camera update's turn and angles). In 14 of 14 starts with the gyro turning, the new
+  zoom camera was updated first in its frame and took the strafe camera's direction from before that frame's turn, and
+  `TurnLedger` gave it none: the view lost that frame's turn (up to 8.6 degrees) while the strafe camera it blends from
+  kept it. Now a camera that is new in the first update after a turn gets that turn with its next one. In game (60 FPS,
+  DualSense USB, no Steam Input, same trace): 22 of 22 starts end where the strafe camera does, within 0.02 degrees.
+- Same trace: the controller's own reports (DualSense, USB) pause 26-30 ms about every 2.6-3.3 s, and 16-18 ms in a second
+  series of about 2.6 s (gaps in the sensor's own clock, so not in our reading). 14 frames in 120 s had no report;
+  `SensorPacer` turns the 0 / double turn into a dip and a rise of up to about 50% over two frames. The cause isn't
+  known. No frame was left unpaced in the trace; the "burst delivery" counts started after a later 30 s loading.
+- Jumps of up to 45 degrees in one frame, from `SensorPacer` (any game; Part I's second trace, 5 frames over 7 degrees off
+  GyroLib's own turn). GyroLib had latched its burst delivery with a USB DualSense (all 19 frames without a report still had
+  a turn; it stays latched until the source restarts), so an update's turn no longer belongs to the reports read in it.
+  Before a pause of the reports one update had a single report, 1.3 ms after the last, and a whole frame's turn (3.4
+  degrees): the pacer took it for ten times the speed. Now it never turns faster than 1.25 times GyroLib's fastest update
+  of the last 50 ms. Replaying both traces: 45.2 becomes 4.4 degrees and the RMS jitter 1.30 becomes 0.47 (GyroLib's own
+  0.29); the trace without the latch doesn't change. In game with the latch on (third trace, 60 FPS): at most
+  14.3 degrees in a frame, GyroLib's own turn passed on unpaced, where the old pacer replayed on the same input gives 85.6.
+  Why GyroLib latches with this pad isn't known: its test (`MotionDelivery::observe`) takes reports read in one update, all
+  stamped with the read time, for a burst.
+- Left after that (third trace): the pad's pauses of 26-30 ms came every 1.0 s for most of it (111 in 120 s, against 45 in
+  the second trace), with the PC's USB cooling software closed, so that isn't what causes them. Around them the turn still
+  drops and doubles: with the latch, GyroLib itself gave 14.3 degrees between frames of 6.5 and 7.2; pauses of up to 56 ms
+  gave 0.1, 8.5 and 0.9 degrees in a row.
+- Those pauses come from the wireless link of the pad used, not from the PC, the game or Gyro4All. The "USB DualSense" of
+  the Part I traces above is a DualSense behind an adapter that shows it as a USB one (054C:0CE6, about 495 reports/s
+  instead of 250, sequence byte always 0, extra interfaces MI_04 to MI_06 named "Kitsune Input ..."). Read straight from its
+  HID interface with the game closed, the pauses are the same: for about 24 ms the adapter repeats the last report every
+  4 ms (the sensor's clock stands still), then the new ones jump 13-15 ms each; USB never went over 4.1 ms without a report.
+  So GyroLib's burst delivery isn't plainly wrong with this pad. `tools/padgaps.py` (40 s each, waits over 16.7 ms for a new
+  reading, per minute): adapter at 500 Hz 24, at 1000 Hz 27 (765 new readings/s), the PC's own Bluetooth 309, the DualSense
+  on its cable 0 (250 readings/s, longest wait 4.3 ms).
+  After a firmware update of the adapter (500 Hz): 0 in two measurements (40 and 50 s), 497 readings/s, longest wait
+  14 ms; 22-23 waits of 12-14 ms per minute are left.
+  In game with it (Part I, fourth trace, 115 s): burst delivery never latched, no step over 2 degrees between paced frames
+  (GyroLib's raw turn has 9), RMS jitter 0.10 degrees against 0.48 in the third trace; 15 of 15 aim starts kept their turn.
+  The new zoom camera still gets its first frame's turn one frame late (0, then 4.32 degrees between turns of about 2).
+  Both original methods occupy vtable slot `+0x260`. Direct camera reads from the owner
+  worker were intermittently inconsistent; moving the source snapshot to the native callback
+  after its update resolved the missing gyro in both views. The owner queues integrated turns
+  for the active identity; the native callback validates that identity again before writing.
+  The timer at `[exe+0x6433108]+0x2E0` is zero in pause; cursor, focus and panel gates also apply.
+- Zoom: the manager's displayed horizontal FOV at `+0x1E0` agrees with perspective scale X
+  at `+0x270`; Y at `+0x284` gives the vertical FOV. The reference is the strafe nominal
+  FOV at `+0x888` multiplied by the game's global FOV scale at `exe+0x35635C4`, learnt only
+  once the displayed projection matches it. The debug/default global (70 degrees) was unsuitable.
+  The reference remains through aim, resets on manager generation changes, and respects
+  `ZoomReferenceFOV=`. The strafe settings getter (`exe+0x16800D8`, vtable slot `+0x338`)
+  and the scaled FOV getter (`exe+0x1680078`) establish the layout.
+- Local gameplay on Gyro4All 1.14.0 / GyroLib 1.4.0, Steam Controller (2026) via wireless receiver,
+  Steam Input on, the game's built-in motion aiming off: both axes worked in free view and
+  ordinary aim, F10 opened and closed, pause stopped turns. With Adapt to Zoom on at 100%,
+  the measured displayed FOV was 78.75 degrees horizontal free (49.6 vertical) and 60 aimed
+  (36.0 vertical), with gyro multiplier 1.000 / 0.704; the free-view multiplier returned to 1.000.
+  The scoped sniper rifle was not yet available in the playthrough. Scope optics, other controllers,
+  Steam Input off, other executable builds, the alternative `tlou-i-l.exe`, and all game transitions
+  need further gameplay testing. The upstream port uses the main branch's existing first-open
+  panel fix and is a separate build from the above playtest.
+- Upstream port built locally on the 1.17.0 tree with the pinned GyroLib 1.5.0 SDK. The x64 Gyro4All
+  suite passed 2,133 unit checks and 32 proxy checks. The SDK settings and distribution tests
+  that failed under long Windows paths passed when retried with short test directories.
+
+## 2026-12-19: DOOM Eternal: the translated controller shown too late for the game's XInput check
+
+- Symptom (Game Pass 1.0.56.0 and Steam builds): gyro works, `shown as XInput controller 0`, then `game polls per slot
+  0/0/0/0`: the game never reads the buttons and sticks.
+- The game polls all four XInput slots (`XINPUT1_3.dll`) right as it registers Raw Input for its window (mouse flags
+  0x230), ~0.3 s after Gyro4All's first frame, and afterwards only polls a slot that was connected. Auto mode showed the
+  DualSense ~5 s later: `dinput8.dll`'s enumeration opens its HID device, which counts as the game reading it until it
+  has been closed unread for 5 s. The posted `WM_DEVICECHANGE` (`DBT_DEVNODES_CHANGED`) starts no new check.
+- Steam log of 2026-12-03: 0 polls for 10 s after the controller was shown; the window lost and regained focus (Raw Input
+  registered again), and slot 0 had 3209 polls by the next report. So it worked or not depending on a focus change after
+  the controller was shown. Inferred from logs; the game's code wasn't read.
+- Change: `Engine::reads_xinput_only()` (idTech: `DOOMEternalx64vk` only). The controller is shown with no wait for the HID
+  sign or the grace period, and until then the first free slot reads as connected, at rest, while a HID game controller
+  is plugged in (`xinput_wmi.cpp`'s list, read at most every 500 ms), unless the frame refused the controller (Xbox pad,
+  Steam Input).
+- Works in game (controller, connection and Steam Input state not recorded). Open: a controller that connects or reconnects during play may
+  still need a window switch (Alt+Tab and back).
 
 ## 2026-12-19: Roboquest (demo): pitch through the engine (`PitchFunction=`)
 
@@ -274,6 +1665,39 @@ cameras, cutscenes, DLC, other stores.
 
 ## Findings
 
+- 2026-12-24 **High On Life: works with no profile; its aim zoom needed `LockedFOV` (all Unreal games).** In game (Steam,
+  DX12, a cave save, Kenny in hand), with a test-only virtual SDL pad sending motion through GyroLib (not committed);
+  and on 2026-12-25 with a real controller (last point).
+  - The gyro turns `ControlRotation` both ways on both axes at the asked rate (25.0 deg/s for 10 deg/s at 2.5x), no drift
+    at rest, also while strafing and after shooting. Off in the pause menu (mouse: cursor; pad: the world's pauser), on
+    again after. The `F10` panel works.
+  - **Zoom:** aiming magnifies the view 1.19 times (measured on screenshots), but `CameraCachePrivate.POV.FOV` stayed 90. The game
+    calls `APlayerCameraManager::SetFOV`, which writes `LockedFOV` (`+0x23c`): 90 -> 80. `GetFOVAngle`
+    (`exe+0x362f5f0`), what is drawn, returns `LockedFOV` when it is above 0, else the cached POV's. `ue::camera_fov` now
+    does the same. It isn't reflected: it is the one float between the reflected `DefaultFOV` and `DefaultOrthoWidth`,
+    and is ignored when that gap isn't exactly one float. After: `gyro x0.839` while aiming with LT, 20.9 deg/s.
+  - The unzoomed reference stays `DefaultFOV` (90): with the game's FOV slider elsewhere the hip-fire scale isn't 1 (not
+    tried). The same now holds in any Unreal game whose FOV setting goes through `SetFOV`.
+  - The game registers Raw Input for game controllers, so `XInput=1` doesn't show it a pad it can't read; with `XInput=2` the
+    virtual pad worked (sticks, LT, RT, Start). Whether it reads a DualSense itself isn't known.
+  - 2026-12-25, a 13-minute session with a Steam Controller (2026), USB, Steam Input on: the gyro works correctly as judged
+    by the player; the log shows x0.839 while aiming (50.5 of 58.7 degrees), off when paused, on again after.
+  - Not checked one by one: other weapons, scripted scenes, the knife's tether, the chainsaw pawn, aim assist against the
+    gyro. Not tested: Steam Input off, other controllers.
+- 2026-12-12 **High On Life (Steam app 1583230): static triage, game closed; not run with Gyro4All yet.**
+  `Oregon\Binaries\Win64\Oregon-Win64-Shipping.exe`, x64, Unreal Engine 4 (WindowsNoEditor pak, PhysX3; the PDB has
+  the string `4.29.3`, likely a studio build number). No packer: `.text` entropy 6.68, no Denuvo, no EasyAntiCheat
+  (`EOSSDK-Win64-Shipping.dll` only). Imports XInput; no `ISteamInput` use. **The game ships its full PDB**
+  (`Oregon-Win64-Shipping.pdb`), so dbghelp names every function. Game classes start with `OR`.
+  - `AORPlayerController::UpdateRotation` (`exe+0x17ee950`) sets `ControlRotation` from its own view quaternion
+    (`+0x5b0`) only when the pawn is an `AORChainsawPawn`; otherwise it tail-calls `APlayerController::UpdateRotation`
+    (`exe+0x36456a0`). So the generic `ControlRotation` path should turn the on-foot view with no profile.
+    `UpdateViewQuat` builds the view from `GetBaseViewQuatRotation` and `AORPlayerCharacter::ModifyCameraQuat`.
+  - `AORPlayerCameraManager::GetFOVAngle` (`exe+0x17d1150`) returns the camera's POV FOV (vtable `+0x678`, FOV at
+    `+0x18`) outside possession blends, so the generic `CameraCachePrivate.POV.FOV` zoom source should apply. **Wrong:** it returns
+    `LockedFOV` first, see 2026-12-24.
+  - Gamepad aim assist exists (`UORRadialAimAssistHandler`: adhesion, friction) and per-item aim sensitivity
+    (`UORRadialAimSensitivityHandler`, `FItemAimModifiers`); ADS is `UORFireLoop_ADS` (hold or toggle).
 - 2026-12-16 **Mafia II: Definitive Edition: a "Weapon in hand" view.** View 2 inherits the default view, so nothing
   changes until it is set up in the F10 panel (e.g. the gyro off in Default, on with a weapon). On foot and in cover.
   The weapon, found by reading the exe from its Lua bindings (a table of name, function pairs):
@@ -7566,3 +8990,326 @@ hold turns the yaw).
 - **Search never started with the pad in the hands:** the first snapshot needs the camera at rest, and the gyro as right-stick
   input kept it moving (45 s of play without a `godot: search: N nodes` line). The gyro now also pauses 0.6 s at a time (every
   1.8 s) until that first snapshot. The search also shows on-screen notices: what to do, up/down still missing, camera found.
+
+## 2026-12-25 007 First Light: the gyro held still for seconds while hanging from a ledge
+
+- **Symptom in the log:** `gyro press for 2328 ms ... asked 113.8 deg, view moved 24.2 deg; view never responded`, always on the ledge's orbit camera
+  (entity 0x8B, limits yaw +-180, pitch +-65), no camera change, pause or focus loss.
+- **Cause (read-only recording of the orbit state, 100 samples/s):** when the framing changes on a ledge (orbit radius 4.5 <-> 6.0 m, sometimes with
+  a short turn of the yaw by the game), the game sets the camera's yaw and pitch itself every frame, to fixed values, for about 4 s. The gyro's turn was
+  written, then put back before the orbit update used it, so the view stayed still (two freezes: yaw -165.851 / pitch 15.077 and -129.665 / -11.568, unchanged
+  to the last bit). Not the yaw limits.
+- Code (current build: camera world global `exe+0x3F8EC20`, active camera `exe+0x3F8EC68`, orbit update `exe+0x53E610`): the likely writer, from reading the code, is
+  `exe+0x53A960`, which copies a queue of {entity, yaw, pitch} (12 bytes each, `[exe+0x3F8EB88]+0x27A0`) into the orbit state +4/+8, and a second queue (`+0x28B8`, 32 bytes each)
+  into the limits component; called from `exe+0x5393B0`. What fills the queue was not followed.
+- **First fix, choppy:** taking the angles set for a constant and adding the turns kept apart moved the view on every second game frame only (recording: ~23 ms
+  frames, a new view every ~45 ms). The game doesn't hold a constant: each frame it puts back **what the last orbit update left**, so once a turn gets through, the next frame's angles include it.
+- **Fix:** the orbit update's hook compares the active camera's angles with those the last update left and those the gyro wrote. An angle put back to the
+  former gets the gyro's again, right before the orbit update (`angle_hold.hpp`, unit-tested). One the game is turning (the yaw, about 0.9 deg a frame for 0.4-0.8 s, as the character turns
+  a corner: a path of its own that ignores the gyro's turns; the pitch stays free) or a cut is left to it. Log: `glacier: the game set camera <handle>'s angles itself for N ms`. Works in game.
+- **Inspecting an object (picked up):** the game switches to a camera of the object's own (entities 0x13A, 0x13E, 0x140, 0x142, generation 1301, radius 1.8 m, pitch limits
+  +-85) and puts its angles back every frame too, so the fix above let the gyro turn it; the stick moves it a few degrees and it springs back. The gyro is now off there.
+  - The Gameplay World (`[exe+0x657A5E0]`) has bitsets like the camera world: component i has its bitset at `[world+0x38]+0x18*i` and its array at `[world+8]+0x30+0x58*i`
+    ({base, stride}). The player is entity 0. Recorded at 30 samples/s over three inspections of three objects and the play between them: components 31 (`+0x2E8`), 35 (`+0x348`), 68 (`+0x660`: holds a handle
+    that changes with the object) and 69 (`+0x678`, array `+0x17E8`: 32 bytes, +0x10/+0x14 the camera's springing yaw and pitch) are there from the pick-up to the put-down (their cameras' transitions
+    included) and never otherwise. 69 is used, as only two functions of the exe that use the Gameplay World test it; found by the code at `exe+0x1998E96`. Not recorded on a ledge.
+  - Log: `gyro off: no gameplay view (target inspecting an object)`. Not tested in game yet.
+
+## 2026-12-27 RDR2: gyro off in the weapon/item wheel, satchel and log (recent events)
+- Found with `tools/camtrace/states.py --keys --state-key 7 --max-section 2048` (F6 is a game key in RDR2, so the state
+  key is now selectable), one run each for the wheel, the satchel and the log (recent events), then a marked check of every candidate
+  across wheel, satchel, log (recent events) and pause: all four states give the same values.
+- **Dead end**: `exe+0x3ec4654` (dword) was 1 in play and 0 in all four in that game session, but stayed 1 through every
+  opening in the next session. Gating on it turned the gyro off nowhere.
+- Used: `exe+0x3ea3088` (dword), 0 in play, 2 in all four in the search; in the next session a watcher saw it go 0 -> 2
+  or 0 -> 1 and back to 0 on closing. A marked check (wheel, satchel, log; then the log alone, three times) gave 2 each time, with `0x4d5f2643` in the
+  next dword (`exe+0x3ea308c`). The 1 lasts exactly 3 s with `0x332cfff3` there, at moments not marked as one of the
+  three: taken for the HUD shown on demand, not gated. The module gates the gyro while the value is 2 (`view_id` 0, log
+  line `wheel, satchel, log or pause open (2)`).
+- Other matches, not used: float `exe+0x4594420` (and `+0x459f7d0`) is a time scale, 1 in play, 0.1 in the three menus,
+  0.05 in pause, easing back over ~0.4 s (Dead Eye may slow it too); `exe+0x571a4c4` 1 -> 0, `exe+0x5716bcc` /
+  `+0x5bb8b4c` byte 3 0 -> 1, `exe+0x3eb33d8` byte 2 0 -> 1: in the next session only for some openings.
+- Not yet checked in play: Dead Eye, horse, cutscenes, aiming with this gate.
+
+## 2026-12-27 RDR2: the cover camera's recentring after gyro turns
+- In cover the active camera is its own class, vtable `exe+0x3399dc0` (now named "cover" in the diagnostics). A read-only
+  trace in cover showed the front springing back to the cover's direction (pitch to 0) about 0.5 s after each gyro turn,
+  with no undone-write report: the gyro's writes stay, the camera adds its own turn.
+- Cover camera fields, sampled at 40 Hz in cover: on entering it is "settled", `+0xc10` 0.0, `+0xc14` 1.0, `+0xb30` about
+  1.9. The first right-stick move sets 10.0 / 0.85 / 0.0, which stay for the rest of that cover, and the view no longer
+  recentres once the stick is released. The gyro's writes leave the settled values, so the recentring only showed in covers
+  where the stick wasn't touched.
+- Module: on a gyro turn with a settled cover camera, those three values are written as the stick leaves them (log line
+  `cover camera: the gyro's turn stops its recentring`). Not yet confirmed in play which of the three is needed.
+
+## 2026-12-27 RDR2: a "Weapon drawn" view
+- `states.py --keys --state-key 7` (F8 holstered, F7 drawn with R2, not aiming), then marked checks. With aiming as a
+  drawn state no candidate held. Without it (same weapon, four draws): `exe+0x3ea3118` 2 -> 3 and the next dword
+  `exe+0x3ea311c` `0xeeebd175` -> `0x457a6be5`, back on holstering; the same entries 0x90 apart as the menu state
+  (`exe+0x3ea3088` / `+0x308c`), whose id also showed at `+0x311c` while a menu was open. Copies at `exe+0x3ed0fb4` / `+0xfb8`.
+  `exe+0x4a2b8a8..8e4` 0 -> non-zero (pointers) while drawn.
+- Module: view 2 "Weapon drawn" (parent Default, so unchanged until set up) while `+0x311c` is `0x457a6be5` or the aim
+  camera (`exe+0x3399308`) is active; log line `weapon drawn / aimed / holstered`.
+- Not checked: other weapons (rifle, bow, throwables), first person, on horseback.
+- First play session: the menu gate held (8 openings, `(2)` each). The view followed every draw and holster, but around
+  aiming the id left the drawn value for 10-40 ms (holstered then drawn again within one or two frames); holstering now
+  needs 300 ms without it. A camera of vtable `exe+0x3399608` (unknown, FOV 58.4) showed once with a weapon.
+- Cover in that session: the cover camera came up once; no release was logged, and the diagnostics reported "keeps the
+  gyro's writes but the picture doesn't follow" (front -69.0 degrees, rendered 7.2 in 1 s).
+- **Dead end, removed**: the cover "release". In play it fired at each cover (3 times) and changed nothing the player
+  could see; the camera then undid the gyro's front writes 8 frames in a row (stick fallback started, camera yaw moving
+  "by itself"). The diagnostics name `+0xb30` a field that holds the view (heading in radians), so it is the settled
+  camera's heading, not a recentring timer: writing 0 there set the heading. Fields that changed kept -> undone:
+  `+0xc90`, `+0xc94`, `+0xc9c`, `+0xbf8` 0 -> 15, byte `+0x19` 0 -> 1. Still to find: what turns the cover camera's view
+  in both modes.
+- Firing from the hip (R2 held) turned the view back to Default for the whole shot animation. The region is a table of
+  12-byte entries `{index, state, id}` (`exe+0x3ea3084` is entry 6, the menus; `exe+0x3ea3114` entry 18, the weapon).
+  Entry 18's state: 2 holstered, 3 drawn, 4 while firing (id `0x4d5f2643` then, back to 3 / `0x457a6be5` after). The
+  view now takes state 3 or more (`exe+0x3ea3118`) instead of the drawn id.
+- Second play session (state >= 3): the view stayed "Weapon drawn" through the shots, and GyroLib kept the gyro on (its
+  suspends were the panel and menus). Still, the shots block the turn: "the camera keeps the gyro's writes but the
+  picture doesn't follow: third person turned -27.2 degrees, the rendered view -0.7, in 4906 ms". During hip fire the
+  rendered view doesn't come from the third-person camera's front.
+- Hip-fire trace (read-only, 5 marks): each shot from the hip switches the active camera to vtable `exe+0x3399608` (now
+  "hip fire" in the diagnostics) for about 0.75 s, blended from the third-person camera, then to a new third-person camera
+  object. The weapon state goes 3 -> 1 at the switch and stays 1 for about 2 s (until the next draw state 3, or 2 on
+  holstering). The view counted only 3 and more, so after each shot it fell back to Default for ~2 s. Now: drawn while the
+  state is neither 0 nor 2, or the aim or hip-fire camera is active.
+- Open: in the same trace, with state 3 on the third-person camera, the stored front swung about +-27 degrees with the gyro
+  while the heading taken from the rendered forward row (`exe+0x3ec0a60`) moved about +-5; not compared with the weapon
+  holstered yet.
+- Cover trace with nothing written by the module (100 Hz, 4 covers): in the settled mode (`+0xc10` 0) `+0xb30` follows
+  the stored front's heading (radians) through every gyro turn, and both go back to the cover's heading within ~0.4 s of
+  the turn (-12.7 -> 16 -> -12.7, -3 -> -28 -> -3, -155 -> -96 -> -155 degrees). After a right-stick move (`+0xc10` 10,
+  `+0xc14` 0.85, `+0xb30` 0) gyro and stick turns stay. One cover entered with `+0xb30` 0 and `+0xc10` 0 kept the gyro's
+  turns too (74 -> 133 -> 32 degrees, no return). `+0xbf8` 0 -> 15.0 and byte `+0x19` counting up from ~2 s after entry:
+  not the recentring.
+- Write test A (external script, `+0xb30` = 0 every 2 ms while `+0xc10` was 0, nothing else): in two covers the camera
+  then undid the gyro's front writes again and again (stick fallback on and off four times in 8 s). With `+0xb30` held
+  at 0 the settled camera doesn't take its heading from the stored front.
+- Reloading dropped the view to Default for ~2 s. A watcher of the whole table (entries from `exe+0x3ea303c`, 12 bytes
+  each) during marked reloads: entry 18 goes to state 2 with id `0x4d5f2643` while reloading, against 2 / `0xeeebd175`
+  holstered. Holstered is now state 2 with that id only. Other entries seen: 6 (menus) and 20 / 26 change with them.
+- WriteWatch (armed by the module on an undone-writes episode, 3 s): the camera class at that moment was the cover camera
+  (`exe+0x3399dc0`, switched in six times in the 10 s before) while the player was not in cover, so that class is not
+  only cover. Writers of its stored front (`cam+0x7b0`), each every frame: `exe+0x45bcb5`, `exe+0x45c1dc`, `exe+0x45c21b`
+  (the same update as the third-person camera; the last one builds the front from `cam+0x6c0` / `+0x6d0` / `+0x6e0`), plus
+  Gyro4All's own write. A watch on the front only shows that update: the recentring's source is upstream of it.
+- Set aside: the game also springs the cover camera back after right-stick turns at times, so the recentring is the
+  game's own cover behaviour, not something the gyro's writes cause. Next, if taken up again: read the decrypted update
+  code around `exe+0x45c1dc` from the running game's memory (the `.text` is encrypted on disk), upstream of the front's
+  write, for the recentring target.
+
+## 2026-12-27 RDR2: the pitch levels by itself while sprinting
+
+- Sprinting with the right stick idle, the third-person camera (`exe+0x339a6c0`) brings a gyro pitch back to level in
+  ~0.5-1 s (46 -> 10 degrees up, -60 -> 0 down); holding the stick up, the pitch stays at the sprint's top (~45 degrees).
+- Recorded the active camera at 100 Hz with marks (read-only): `+0x518` is the camera's pitch (radians), `+0x500` /
+  `+0x510` the pitch last pressed against a limit (0.733 up, -1.222 down). No timer, flag or weight in the camera's
+  first 0x1000 bytes separates the levelling frames from the rest: what starts it lives elsewhere.
+- Dead end: a right-stick touch of alternating sides (`stick_nudge_x`, nets no turn) each frame for 10 s after every
+  gyro turn in the third-person camera, at 0.15 and then 0.34 (past the 0.30 axial dead zone of the stick fallback's
+  saved model): the pitch still levels. Removed. The stick model is no guide to the game's dead zone anyway: it learns
+  only while the fallback drives the stick.
+- The binoculars set the menu state too (`exe+0x3ea3088` = 2 ~20 ms after their camera `exe+0x3399c08` comes in), so the
+  gate turned the gyro off there. Not a menu while the binocular camera is active.
+- Poker table (seated, first-person camera `exe+0x3396310`): the game undoes the gyro's frame writes, the stick fallback
+  takes over and the camera follows its stick (correlation 0.93 in 1714 frames).
+- The 8 detailed undone-writes dumps of one session (third person unless named):
+  - Bit `0x100` of `cam+0x8a8` (the camera's "asked" flags) is set in five of them and clear while the writes were kept:
+    cover (`0x2159` vs `0x2059`), two third-person episodes (`0x21d9` vs `0x20d9`), one right after aiming, and one with
+    a director request heading 0.873 / pitch -0.175 (the camera stood still: a look-at). The game then drives the view
+    toward `cam+0x864` / `+0x868` (asked heading / pitch, radians). Candidate fix, untested: turn those while the bit is set.
+  - Two with the bit clear: the pitch held (-8 degrees, and -26 at FOV 22.5 with `+0x1a0` 0->1, `+0xe4` 1->0, `+0x80`
+    53.1->22.5: another zoomed mode of the third-person class) while the gyro asked for +1.3..2.2 degrees a frame.
+  - One with the bit clear and gyro steps of ~0.1 degree while the camera turned by itself: likely a false verdict.
+- The detailed undone-writes dumps are now capped at 3 per camera class and session (was 8 in all): the third-person
+  camera used them up before the poker table's first-person episode.
+- Seated first-person camera (same class `exe+0x3396310`), recorded at 100 Hz while the right stick went to each stop
+  (read-only): `cam+0x9f8` / `+0x9fc` are the look offsets from the seat (radians: yaw +-0.785, pitch -1.06..0.52), and
+  the frame's heading and pitch follow them exactly (heading = seat heading + `+0x9f8`). `+0xac8` / `+0xacc` are a
+  clamped copy (`+0xacc` sat at -0.785 while the pitch moved): not the source. `+0x4f0..+0x4fc` (-1.187, 1.257, -1.047,
+  1.047) didn't change seated. Next: write test on `+0x9f8`.
+- Write test (seated, +10 degrees once, read 200 ms later): `+0x9f8` and `+0x9fc` are rewritten to their old values
+  and the view doesn't move: copies of the look offsets, not their source.
+- Read from the running game's memory (the `.text` is encrypted on disk): `+0x9f8` / `+0x9fc` are written at
+  `exe+0x45a9a2` from the finished frame (`cam+0x20`) minus the parent's heading/pitch (`+0xa00` / `+0xa04`): output.
+  The frame is built in the first-person camera's vtable slot `+0x138` (`exe+0x471aa0`, called from the camera
+  post-update `exe+0x454548`): yaw = base + `+0xac8` + `+0xdd0`, pitch = base + `+0xacc` + `+0xdd4` + `+0xa50`
+  (`exe+0x472f77..0x472fbe`). `+0xac8/+0xacc/+0xdd0/+0xdd4` are saved to `+0xa40..+0xa4c` (`exe+0x47261e`) and restored
+  (`exe+0x472a5c`) within the same update: they persist across frames. Next: write test on `+0xac8` / `+0xacc`.
+- The game stopped with ERR_GFX_STATE during this session. Before it, in order: the module's watch on `cam+0x30`
+  (151 threads, 3 s) and the manual watch on `cam+0x9f8` (154 threads, 10 s, 813 hits), both ended 20 s earlier; then
+  the window in the background (23:04:47) while an external script read the camera vtables and ~0x1700 bytes of `.text`
+  (`ReadProcessMemory`, read-only); camera updates stopped and the cursor showed at 23:05:00. No write to game memory in
+  that time. The error came while the game was in the background, when only the code reads ran: likely cause, not
+  proven (the anti-tamper may guard its decrypted pages). Don't read RDR2's `.text` from a running game.
+- Implemented, untested: a first-person camera whose frame writes are undone (stick fallback started) switches to
+  turning its look offsets `+0xac8` (heading, left positive) / `+0xacc` (pitch), clamped to +-0.785 / -0.785..0.524 as
+  seen seated; undone again (stood up in the same object) switches back to the frame; at most 6 switches per camera
+  object. The stick fallback's probe write ends the fallback once the offsets keep the turn.
+- Tested seated: the module switched to `+0xac8` / `+0xacc` but the stick fallback never ended (probe writes still
+  undone). A 12 s read-only trace seated: `+0xac8` / `+0xacc` (and their saved copies `+0xa40` / `+0xa44`) change only
+  with stick input (15% of frames against the view's 52%), follow the view's turn (frame-to-frame correlation 0.99 yaw,
+  0.90 pitch), range +-45 deg yaw. Write test (+10 deg each, seated, stick still): both back to the old value within
+  200 ms, the view didn't move: they are rewritten from a source outside the fields read so far, probably outside the
+  camera object (the ped's look or the seat). Implementation removed; the seated camera stays on the stick fallback.
+- Read-only trace of the 13 heap objects the seated camera points to (one level, 0x1000 bytes each): nothing there
+  follows the stick; `+0xac8` / `+0xacc` stay the best match. Write test on `+0xac8` / `+0xacc` together with
+  `+0xa40` / `+0xa44`: all back to the exact old value within 200 ms, the view didn't move. The value is kept somewhere
+  else (deeper objects or a global). Next: search writable memory for the value's exact bits at two stick positions.
+- Exact-bits search of writable memory for `+0xac8` / `+0xacc` at four stick positions: one more copy of each, in a
+  heap object with vtable `exe+0x337e330` (yaw at object `+0x30`, pitch at `+0x48`; constants 180, 90, 250, 1080, 190,
+  820 nearby). Write test: rewritten within 300 ms, the view didn't move. No stored copy of the angle is the source: the
+  game keeps the seated look in another form (a direction or orientation) and derives these angles from it. Seated
+  first person stays on the stick fallback (its model explains 93-100% of the camera's motion).
+
+### 2026-12-28 RDR2: first person on foot, the pitch levels while walking
+
+- Read-only trace (first-person camera, vtable `exe+0x3396310`, standing in camp, 100 s): standing, `+0xdc4` and
+  `+0x9fc` hold the view's pitch (`+0xac8`/`+0xacc`/`+0xa50`/`+0xdd4` stay 0). Walking after a gyro look up or down,
+  the pitch eases to about -2 deg in 0.5-1 s (59 deg to level in ~0.6 s, slow start then ~4 deg per frame). No camera
+  field (first 0x1000 bytes) toggles at the three onsets found: the trigger is outside the camera, like the
+  third-person sprint levelling. The module judges writes on yaw only, so the log shows nothing of it.
+- With the game's camera auto-center off (Settings > Camera) the pitch no longer levels while walking: it was the
+  game's own auto-center, which acts whenever the right stick is released. Walking in first person, though, the yaw
+  writes are undone in stretches (stick fallback on at 00:21:16, :24, :28, off again 1-4 s later, presumably when the
+  walk stops; the camera followed the right stick, correlation 0.94-0.98; learnt stick 170-200 deg/s, model fit
+  57-65%, against 368 deg/s standing). Standing, the body turns to take a first-person turn past its limit (the cut
+  carried by `cut_yaw`); walking, apparently not: the frame stays within the body's limit. Each start loses the 8
+  undone frames before the fallback takes over. Not traced yet: the body heading while walking.
+- Read-only trace walking in first person (camera plus the 11 heap objects it points to, 100 Hz, 30 s): the object at
+  `[cam+0x498]` holds a level heading at `+0x40`/`+0x50` and a position at `+0x130`/`+0x140` about 0.64 m from the
+  camera; its heading is the camera's of 1-2 frames before (|cam - it| median 1.2 deg, 99% under 27 deg, also standing).
+  At the fallback starts the camera stops dead for 6-8 frames with its heading equal to that one (difference 0.00-0.03
+  deg, t 29.39-29.49 for the 00:27:43 start): in those frames the game sets the camera to the body's heading, which
+  doesn't hold the gyro's last turns, so the writes are lost. Not found yet: what sets those frames, and whether that
+  heading is the ped's own (writable) or a copy.
+- Write test on `[cam+0x498]` rows `+0x40`/`+0x50` (+20 deg about the vertical): standing, back to the old heading
+  within 300 ms and neither camera nor body turned (5 of 5); walking, no consistent +20 deg in the camera (15 tries,
+  changes from -2 to +50 deg, as large as the gyro's own turns then). A copy of the body's heading, not the source.
+- Search of writable memory (thread stacks left out) for the body's heading at 8 standing headings: 20 floats (radians)
+  and 48 level directions survive. Write test (+20 deg, right row too where it forms a matrix): none turns the camera;
+  5 directions and 1 float keep a changed value for 250 ms (heap objects, not identified), the rest are rewritten.
+  Standing, the body follows the camera, so a write to the ped's own heading needn't move the camera: whether one of
+  those 6 is it can only show while walking, where the game sets the camera to the body.
+- Those 6 again (+20 deg each, standing, first person): camera and body copy unchanged at 0.25 s and 1 s. None turns
+  the body or the view; the walking losses stay on the stick fallback.
+- The same 6 while walking straight (4 rounds): camera and body copy unchanged (at most +0.2 deg). Dead end.
+- Implemented, untested: each first-person yaw write also turns the body copy `[cam+0x498]` rows `+0x40`/`+0x50` by the
+  same angle, so frames where the game sets the camera to it keep the gyro's turn. Diagnostic: `rage: the first-person
+  camera was set to the body's heading against the gyro's turn N frames in the last 10 s (longest run M)`.
+- Test of the body-copy turn: no effect (fallback still every 4-5 s walking; the lock counter, which needs the copy
+  reset too, saw 1-10 frames per 10 s). Removed. The undone dumps show the real mechanism: after each write the camera
+  moves 10-16% of the way to the written heading (-0.25 written, -0.04 moved; -13.5 written, -1.45 moved): walking,
+  the camera stays with the body and the body turns toward the written heading at its own pace. The writes aren't
+  undone, only slowed; the stick fallback judged them undone (less than half kept).
+- Implemented, untested: a first-person write followed 3-90% of the way (a clear turn, within 100 ms) is a slow
+  follow: the rest (`cut_yaw`) is carried whole (up to 120 deg, no 1.5 s limit, not dropped when the gyro reverses),
+  and `view_angles` reports camera heading + carried rest, so the stick fallback sees the write kept. Log once:
+  `rage: walking, the first-person camera follows the body, which turns toward the gyro's heading at its own pace`.
+- Test of the slow-follow carry: the fallback still started every 5 s. Its dumps: yaw frozen (83.03-83.07 while +0.2
+  to +1.2 deg was written, the pitch written meanwhile kept: 63 to 18 deg), or moving 0.06-0.09 deg per frame for 2-6
+  deg written: the body turns after the written heading slowly or not at all, while the game's stick turns it at ~320
+  deg/s (the fallback's learnt model explains 93%). Looking up and down while walking straight, the yaw hold started
+  the fallback for both axes, and the pitch lost range. Slow-follow carry removed.
+- Implemented, untested: `EngineFrame::stick_yaw` (core: the engine writes the pitch, the gyro's yaw goes to the blind
+  stick fallback; the mirror of `stick_pitch`). RDR2 sets it while the first-person camera is held to the body's
+  heading: entered when a cut write leaves the camera on the body copy's heading (`[cam+0x498]+0x50`, within 0.02 deg),
+  kept while the camera turns on that heading exactly, left 750 ms after the last such frame. Log: `rage: the game holds
+  the first-person camera to the body's heading (walking): its yaw goes to the stick ...`, then a count every 30 s.
+- Only inside the camp (forced slow walk there). Test of the hold detection: holds caught when the camera froze
+  (0.75-1.1 s each, about one per 10 s), but the plain fallback still started when the body turned part of the way
+  (camera +0.7..1.7 deg per frame for +1.5..3.6 written): the body copy is just the camera's heading of the frame
+  before, so "on the body copy" only catches a frozen camera. Changed: a hold is also a write that lost 30% or more of a
+  turn of 0.3 deg or more while walking (camera position, cam+0x50, moving faster than 0.5 m/s); 750 ms each.
+- Test of the partial-cut detection (camp, first person): holds caught about every 2.4 s (10 in 30 s), 750 ms each, so
+  the yaw went to the stick about a third of the time walking. One plain fallback of 15.7 s left: yaw frozen at the
+  camera's heading while 0.11-0.22 deg yaw writes (under the 0.3 threshold) went in, the pitch kept; the frozen-camera
+  check didn't catch it. Its dump: camera fields `+0xa14` 0->1 and `+0xe2c` 0x9->0x2b while undone, back when kept
+  again (director `+0x2a8` 0x100001->0x100000): candidates for the hold's own flag, not checked yet.
+- Diagnostic added: `rage: first-person fields +0xa14 ..., +0xe2c ...` when either changes in first person and at each
+  hold start/end (300 lines a session at most), to check them against the holds.
+- Dead end: neither field marks the hold. In the camp `+0xa14` stayed 0 and `+0xe2c` 9 (0/1 for a frame at times,
+  unrelated to the holds) through 11 holds in 30 s. Outside the camp (21 s walking in first person): no hold and no
+  fallback, so the detection doesn't fire there. The holds come every 2.4-2.6 s walking in the camp, like a step
+  cycle; their real length is unknown (each shows as 750 ms, the detection's own hold time).
+- Field logging removed. The hold time after the last sign of a hold is now 250 ms (was 750): less time on the
+  stick, more switches. Not tested in game.
+- 2026-12-28 **Mass Effect: Andromeda: the vertical gyro stuck on fast movements (1.18.0, Steam build, Steam Controller).**
+  - Cause: the learned pitch sign flipped on upright cameras. A log of about 3 min has 90 relation changes, upright
+    pairs reading as inverted for 33 ms to 1.8 s at a time (one 8.5 s, one 51 s mostly out of focus); meanwhile the
+    gyro's pitch went in backwards. The score (input smoothed x0.8, correlated with the view's tilt) assumed a short
+    lag. Simulated at 30 Hz with a 100 ms spring and 2 updates of delay: a 4 Hz shake flips it 159 times in 10 s, a
+    5 Hz one leaves it inverted.
+  - Fix: `mea_pitch_sign.hpp` (header-only, `test_mea_pitch_sign`). Only a tilt held one way counts: its first 200 ms
+    are skipped (the view may still be on the movement before), then each 100 ms with 1 deg of input or more is a vote;
+    under 0.3 deg of view per degree of input is no vote (pitch limit). One vote sets a new pair, or one back after
+    1 s; three in a row change a settled one. Tested on lags of 0-100 ms spring plus 0-2 updates, 0.25-7 Hz, 3-20 deg,
+    upright and inverted. The scanner is learned after about 0.3 s of steady tilt.
+  - In game (DualSense over USB, no Steam Input, 2.7 min): the only pair whose sign changed had been idle for seconds
+    (address reused by another camera); no flips on a camera in use. Three pairs were learned as inverted, the rest upright.
+    About 31 odometer updates/s against 150 presents/s here too.
+  - Lag, measured (a step in the gyro's total written from outside, the view read at ~4 kHz): the camera has no spring of its
+    own. The pair goes in 1:1 at the 30 Hz tick, and the frames show the view interpolated between the last two ticks,
+    so a turn shows 33 ms late. The fraction and the ticks are readable: transform manager `[exe+0x42ea7a0]`, client buffers
+    `+0x68` (`+0x68 + 8 * realm`), there `+0x420` the newest tick's buffer (`+0x418` its number, `+0x420` the one before) and
+    `+0x428` the fraction (`exe+0x15abf50` reads them). An update made while tick n is the newest shows as n + 1; start +
+    fraction * (end - start) of the turn's total matched the view to 0.001 deg.
+  - The render view: `exe+0x14bb5d0` walks the views (list `exe+0x42ea5c8`), takes each one's interpolated transform
+    (`exe+0x14bb370`) and builds it with `exe+0x14fb000` (view, u16 id, output, settings, two transforms of 9 rows).
+    Settings `+0x94` = vertical FOV (radians), `+0x90` = aspect.
+  - Camera objects: pair - 0xC0 (or - 0xD8) = strategy, `+0x18` InputController, its `+0x30` CinebotCameraMode, `+0x98` the mode's
+    FOV (degrees), `+0x100` its name; controllers are chained by `+0x40` / `+0x48`. TrackableController `+0x200` = the followed
+    point (world). Modes in memory: `PlayerExplorationCameraMode` (60), `PlayerCombatCameraMode` (45, weapon out),
+    `PlayerScanningCameraMode` (45; view pitch = -pair pitch), `PlayerAim`, `PlayerAimSniper`, `PlayerJumpingCombat`, `PlayerPowerNova`,
+    `SecurityCamera`. The camera turns rigidly round the point: exploration (0, 0.25, 2.7) m right/up/back, scanner (0.6, -0.06,
+    1.25), combat (0.5, 0.55, 1.53) from 1.33 m above it (there the point is at the feet).
+  - Fixes: the scanner's sign comes from its mode's name (learning only for unknown modes); `mea_view_lead.hpp`
+    turns each frame's render view by the turn it lacks, round the followed point; zoom compensation from the view's FOV against
+    the exploration mode's. The render view's build is an inline hook (the first change to the exe's code here).
+    `sync_gyro_frame` now lets one caller in at a time.
+  - In game (DualSense over USB, no Steam Input): on foot a step of the gyro's total shows in the next frame (1-4 ms; before,
+    complete after up to 55). The scanner's pitch is right from its first update, twice. Zoom: 25 of 60 deg aiming, gyro
+    x0.384. Aiming mode: FOV 25, turns round a point 1.556 m above the feet, offset (0.55, 0.27, 1.50). Sniper, jumping
+    and vehicle modes not measured.
+  - Found there: single frames took the turn twice. When the fraction is exactly 0 the game skips the interpolation and shows the
+    newest tick (`exe+0x15abfcb`), not the one before. `ViewLead::lead` now does the same.
+  - The view jumped when the weapon came out, when aiming started and when it ended. Each mode change starts a camera, whose
+    angles come from the last tick's view, and the game reuses the freed cameras' pair addresses. `hk_update` kept the turn
+    applied per address, so a new camera got all the gyro's turn since an earlier one used its address (measured: 2.37 deg shown
+    for 2.46 of stale turn, 8.91 for 9.27), and one at a new address lost a tick's turn (2.36 for 2.45). A camera that starts (new
+    pair, another mode, or 100 ms without updates) now counts from the last tick's total (`ViewLead::taken`).
+  - Two more modes on foot: `playerjumpingexplorationcameramode`, `playerjumpaimcameramode` (lower case in the game, so names are
+    compared without case). Learning took the second as inverted within a blend, where the view isn't that camera's: both
+    are in `kModes` as upright (jumping exploration learned as upright; jump aim read in game: view 43.1, pair 43.1).
+  - In game with that fix: 20 camera changes, most at reused addresses with up to 41 deg of stale turn; none of it shows (0.1 deg
+    of pitch beyond the gyro's in the aiming changes). No doubled frame in 130 frames of test steps.
+  - The lead went past the pitch limits on fast movements and fell back on the next tick (68.8 to 60.0 deg looking up). Limits read in
+    game: 60 up; -75 down with the weapon out and aiming, -50 in the scanner. They are in `kModes` and `pitch_within` stops the lead
+    there. Exploration's lower limit isn't measured (taken as -75). In game: the view stops at exactly 60.00, -75.00 and
+    -50.00, no frame past them in 34000. Zoom factors 0.384 at 25 deg, 0.717 at 45, 0.845 at 52, 1 at 60.
+  - More modes seen in play, now in `kModes` as upright (every one learned in that session was): `PlayerSprintCombatMode`,
+    `PlayerSprintExplorationMode`, `PlayerMeleeHeavyMode` (names without "Camera": they weren't read as modes, so no turning
+    centre), `playerevadecombatcameramode`, `playerjumpevadecombatcameramode`, `playermantlecombatcameramode`. Their heights and limits
+    are their relatives', not measured.
+  - The gyro stayed on in menus: the player's camera keeps running behind them, and the lead turned the menu's own view too. In a
+    menu that camera updates twice per tick (60/s; 30/s in play, read outdoors and in the hub), and the main view stands still
+    (FOV 30, pitch 0) while the camera's pitch moves. `MenuPace` (five such ticks in a row; in play up to two were seen, when a camera starts) counts as no gameplay view, and so does
+    a main view farther than 50 m from the followed point. The static view copy isn't always the main view: in the hub it is the
+    ship's outside or a menu scene (0, -311, -123), so distances read from it say nothing about the main view.
+  - Hub modes (ships, stations): `playerhubcameramode`, `playerhubzoomcameramode`, upright. Mode names are matched without case
+    everywhere now: the lower case ones weren't read as modes, so their cameras had no turning centre.
+  - In game (10 minutes, ship and outdoors): the gyro went off in each of the five menus opened and came back on leaving them; no
+    other cut while sprinting, jumping, drawing or aiming. Scanner inverted from its first update, zoom x0.384 / x0.717 / x1.
+  - The ship's cockpit, `CinebotMode_TempestCockpit`, shows its pitch inverted like the scanner (learned so twice, after 12 and 15 s): now
+    in `kModes`, with `playerevadeexplorationcameramode` and `playerevadeexplorationjumpcameramode` (upright, assumed). Built,
+    unit-tested; not run in game.
+  - The weapon wheel keeps the camera, its 30 updates/s, FOV 60 and the view as in play. What tells it apart (80 s recorded at 2 samples/s,
+    five openings, no miss): the static `map<player, count>` of `ClientAutoReleaseUIInputEntity` (vtable `exe+0x2dd9e38`, taking the pad
+    `exe+0x8e2160`), map `exe+0x4330b50`, size `+0x28` (`exe+0x4330b78`): 0 in play, 1 with the wheel open (the game stands still). Dead ends: `exe+0x40acxxx` follows
+    the wheel too but is the allocator's free lists; `UIRadialSelectorWidgetEntity` and `InventoryWheelDataProviderEntity` objects
+    also exist with the wheel closed. A first build read it the other way round (0 = open) and cut the gyro in play instead; its log shows
+    the size at 0 through 30 s of combat, jumps and aiming. The gate reads the size in the camera's update. In game (one
+    minute on foot): the gyro went off within 3 ms of each opening (exploring, weapon out) and came back on closing, with no other cut
+    while exploring, in combat or aiming. Not run with it: scanner, hub, driving. Log: `the game's interface takes the pad` / `gives back the pad`.

@@ -45,8 +45,7 @@ public static class ExeFinder
                 if (entry is DirectoryInfo sub)
                 {
                     if (IsAntiCheat(sub.Name)) antiCheat = sub.Name;
-                    // A junction can lead out of the game, or back into it.
-                    else if (depth < MaxDepth && !SkipDirs.Contains(sub.Name) && sub.LinkTarget is null &&
+                    else if (depth < MaxDepth && !SkipDirs.Contains(sub.Name) && !IsLink(sub) &&
                              !sub.Name.EndsWith("_Data", StringComparison.OrdinalIgnoreCase))
                         Walk(sub, depth + 1);
                 }
@@ -58,6 +57,10 @@ public static class ExeFinder
                 }
             }
         }
+
+        // A link can lead out of the game, or back into it. LinkTarget opens the folder: only for those marked as something special, which
+        // a cloud drive's folders are too. Wine marks Linux's links, but may not tell where they lead.
+        static bool IsLink(DirectoryInfo sub) => sub.Attributes.HasFlag(FileAttributes.ReparsePoint) && (Wine.Running || sub.LinkTarget is not null);
 
         int Rank(FileInfo file)
         {
@@ -79,17 +82,21 @@ public static class ExeFinder
         }
     }
 
-    /// <summary>"Unreal Engine" (4 and 5) or "Unity" by the files around the exe, "" for any other engine.</summary>
-    public static string ProbeEngine(string exe)
+    /// <summary>"Unreal Engine" (4 and 5), "Unreal Engine 3" or "Unity" by the files around the exe, "" for any other engine.</summary>
+    public static string EngineOf(string exe)
     {
         var dir = Path.GetDirectoryName(exe)!;
         var stem = Path.GetFileNameWithoutExtension(exe);
         if (File.Exists(Path.Combine(dir, "UnityPlayer.dll")) || Directory.Exists(Path.Combine(dir, stem + "_Data"))) return "Unity";
-        // <Project>\Binaries\Win64\<exe> and <Project>\Content\Paks. Unreal Engine 3 has Binaries too, but no Content\Paks.
+        if (stem.EndsWith("-Shipping", StringComparison.OrdinalIgnoreCase)) return "Unreal Engine";
+        // <root>\Binaries\Win64\<exe>, with <root>\Content\Paks, or in Unreal Engine 3 <root>\<Game>\CookedPC* (as src/engines/unrealEngine3 looks for it).
         var binaries = Path.GetDirectoryName(dir);
-        var unreal = stem.EndsWith("-Shipping", StringComparison.OrdinalIgnoreCase) ||
-                     (Text.Same(Path.GetFileName(binaries) ?? "", "Binaries") && Directory.Exists(Path.Combine(Path.GetDirectoryName(binaries)!, "Content", "Paks")));
-        return unreal ? "Unreal Engine" : "";
+        if (!Text.Same(Path.GetFileName(binaries) ?? "", "Binaries")) return "";
+        var root = Path.GetDirectoryName(binaries)!;
+        if (Directory.Exists(Path.Combine(root, "Content", "Paks"))) return "Unreal Engine";
+        // These options skip what can't be read.
+        var options = new EnumerationOptions();
+        return Directory.EnumerateDirectories(root, "*", options).Any(sub => Directory.EnumerateDirectories(sub, "CookedPC*", options).Any()) ? "Unreal Engine 3" : "";
     }
 
     /// <summary>Anti-cheat folders sit at the game's root, above an exe the user picked by hand.</summary>

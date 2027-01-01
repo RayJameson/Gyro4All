@@ -3,7 +3,7 @@
 # Additional permissions under GNU GPL version 3 section 7: see COPYING.md
 
 cmake_minimum_required(VERSION 3.24)
-project(Gyro4All VERSION 1.17.0 LANGUAGES C CXX)  # the one place the Gyro4All version lives (DLL log line + release zip name)
+project(Gyro4All VERSION 1.19.0 LANGUAGES C CXX)  # the one place the Gyro4All version lives (DLL log line + release zip name)
 set(CMAKE_CXX_STANDARD 20)
 set(CMAKE_MSVC_RUNTIME_LIBRARY "MultiThreaded")  # static CRT: one less DLL to ship
 
@@ -21,10 +21,13 @@ set(MINHOOK_DIR "${CMAKE_CURRENT_SOURCE_DIR}/../third_party/minhook-1.3.4")
 if(GYRO4ALL_X86)
     set(MINHOOK_HDE "${MINHOOK_DIR}/src/hde/hde32.c")
 else()
-    set(MINHOOK_HDE "${MINHOOK_DIR}/src/hde/hde64.c")
+    # MinHook moves AVX instructions too (core/hde64_vex.c), without changing its sources.
+    set(MINHOOK_HDE "${MINHOOK_DIR}/src/hde/hde64.c" core/hde64_vex.c)
+    set_source_files_properties(core/hde64_vex.c PROPERTIES INCLUDE_DIRECTORIES "${MINHOOK_DIR}/src/hde")
+    set_source_files_properties("${MINHOOK_DIR}/src/trampoline.c" PROPERTIES COMPILE_DEFINITIONS "hde64_disasm=gyro_hde64_disasm")
 endif()
 add_library(minhook STATIC "${MINHOOK_DIR}/src/buffer.c" "${MINHOOK_DIR}/src/hook.c" "${MINHOOK_DIR}/src/trampoline.c"
-            "${MINHOOK_HDE}")
+            ${MINHOOK_HDE})
 target_include_directories(minhook PUBLIC "${MINHOOK_DIR}/include")
 
 # Build settings shared by the core and every engine module.
@@ -43,6 +46,7 @@ if(GYRO4ALL_X86)
     add_subdirectory(engines/chrome)
     add_subdirectory(engines/dunia)
     add_subdirectory(engines/foundation)
+    add_subdirectory(engines/gamebryo)
     add_subdirectory(engines/generic)
     add_subdirectory(engines/mtFramework)
     add_subdirectory(engines/platinum)
@@ -51,7 +55,7 @@ if(GYRO4ALL_X86)
     add_subdirectory(engines/unrealEngine2)
     add_subdirectory(engines/unrealEngine3)
     add_subdirectory(engines/unity)
-    set(GYRO4ALL_ENGINES gyro_cathode gyro_chrome gyro_dunia gyro_foundation gyro_generic gyro_mt gyro_platinum gyro_rage gyro_unreal gyro_unreal2 gyro_unreal3 gyro_unity)
+    set(GYRO4ALL_ENGINES gyro_cathode gyro_chrome gyro_dunia gyro_foundation gyro_gamebryo gyro_generic gyro_mt gyro_platinum gyro_rage gyro_unreal gyro_unreal2 gyro_unreal3 gyro_unity)
     set(GYRO4ALL_REGISTRY engine_registry_x86.cpp)
 else()
     add_subdirectory(engines/unrealEngine)
@@ -79,15 +83,17 @@ else()
     add_subdirectory(engines/fusion)
     add_subdirectory(engines/halo)
     add_subdirectory(engines/insomniac)
+    add_subdirectory(engines/naughtyDog)
     add_subdirectory(engines/kinetica)
     add_subdirectory(engines/mgs4)
+    add_subdirectory(engines/creation)
     add_subdirectory(engines/noMansSky)
     add_subdirectory(engines/tpp)
     add_subdirectory(engines/unity)
     add_subdirectory(engines/godot)
     set(GYRO4ALL_ENGINES gyro_unreal gyro_re gyro_frostbite gyro_idtech gyro_source gyro_unreal3 gyro_foura gyro_swarm
         gyro_cryengine gyro_glacier gyro_northlight gyro_asura gyro_rage gyro_red gyro_platinum gyro_dawn gyro_decima
-        gyro_toylogic gyro_foundation gyro_genome gyro_dunia gyro_illusion gyro_fusion gyro_halo gyro_insomniac gyro_kinetica gyro_mgs4 gyro_nms gyro_tpp gyro_unity gyro_godot)
+        gyro_toylogic gyro_foundation gyro_genome gyro_dunia gyro_illusion gyro_fusion gyro_halo gyro_insomniac gyro_naughty_dog gyro_kinetica gyro_mgs4 gyro_creation gyro_nms gyro_tpp gyro_unity gyro_godot)
     set(GYRO4ALL_REGISTRY engine_registry.cpp)
 endif()
 # panel/: gyro4all.dll, the settings panel for non-DX12 games (dynamic CRT, loaded by winmm.dll only when needed).
@@ -112,18 +118,18 @@ target_link_options(Gyro4All PRIVATE /DEBUG /PDBALTPATH:$<TARGET_PDB_FILE_NAME:G
 
 # Unit tests of the parts that need no game (the Unreal profile's views, the core's Match=Camera choice):
 # tools/test-gyro4all.sh builds and runs them. Never shipped.
-add_executable(gyro4all_tests ../tests/profile_tests.cpp ../tests/profile_trigger_tests.cpp ../tests/trigger_trace_tests.cpp ../tests/update_rotation_x86_tests.cpp ../tests/hooks_tests.cpp core/hooks.cpp engines/unrealEngine/ue_profile.cpp engines/unity/unity_profile.cpp core/settings.cpp core/log.cpp core/stick_fallback.cpp core/stick_response.cpp core/stick_camera.cpp core/sensor_pacer.cpp)
+add_executable(gyro4all_tests ../tests/profile_tests.cpp ../tests/profile_trigger_tests.cpp ../tests/trigger_trace_tests.cpp ../tests/update_rotation_x86_tests.cpp ../tests/hooks_tests.cpp ../tests/gamebryo_tests.cpp ../tests/creation_tests.cpp core/hooks.cpp engines/unrealEngine/ue_profile.cpp engines/unity/unity_profile.cpp core/settings.cpp core/log.cpp core/stick_fallback.cpp core/stick_response.cpp core/stick_camera.cpp core/sensor_pacer.cpp)
 # The Unreal disassembly tests decode x64 code (hde64) and x86 code (hde32) whatever the build's own architecture; MinHook
 # brings the build's own decoder.
 if(GYRO4ALL_X86)
     target_sources(gyro4all_tests PRIVATE ../tests/hde64_x86.c)
 else()
     target_sources(gyro4all_tests PRIVATE ../tests/hde32_x64.c)
-    target_include_directories(gyro4all_tests PRIVATE engines/insomniac engines/noMansSky)
+    target_include_directories(gyro4all_tests PRIVATE engines/glacier engines/insomniac engines/noMansSky engines/naughtyDog)
     # MinHook's own code, unchanged: its C4701 (a variable /W4 can't prove set) isn't ours.
     set_source_files_properties(../tests/hde32_x64.c PROPERTIES COMPILE_OPTIONS /wd4701)
 endif()
-target_include_directories(gyro4all_tests PRIVATE core engines/unrealEngine engines/unity engines/godot engines/decima engines/illusion engines/fusion "${MINHOOK_DIR}/src/hde")
+target_include_directories(gyro4all_tests PRIVATE core engines/unrealEngine engines/unity engines/godot engines/decima engines/illusion engines/frostbite engines/fusion engines/gamebryo engines/creation engines/reEngine engines/rage "${MINHOOK_DIR}/src/hde")
 target_link_libraries(gyro4all_tests PRIVATE minhook)
 target_compile_definitions(gyro4all_tests PRIVATE WIN32_LEAN_AND_MEAN NOMINMAX UNICODE _UNICODE
                            "GYRO4ALL_VERSION=\"${PROJECT_VERSION}\"")

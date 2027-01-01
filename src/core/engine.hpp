@@ -60,12 +60,26 @@ struct EngineFrame {
     // stick's position itself): apply() gets the yaw only (pitch 0), and the gyro's pitch goes to the game as
     // right-stick input (the stick fallback, blind, on that axis only).
     bool stick_pitch = false;
+    // The other way round: the engine turns the pitch itself but not the yaw this frame (RDR2's first-person camera while
+    // the game holds it to the body's heading): apply() gets the pitch only (yaw 0), and the gyro's yaw goes to the game
+    // as right-stick input (the stick fallback, blind, on that axis only).
+    bool stick_yaw = false;
     // Current and unzoomed reference FOV for GyroLib's zoom compensation. Both vertical degrees, same projection.
     // Empty or invalid values bypass compensation for this update; the engine converts any horizontal FOV itself.
     std::optional<ZoomFov> zoom_fov;
     // A small right-stick deflection (-1..1, horizontal) shown to the game this frame, while the player's own stick and
     // the stick fallback are idle: for games whose camera only goes free after seeing stick input (0 = none).
     float stick_nudge_x = 0;
+};
+
+// What the stick fallback found about the gyro's camera writes this frame (Engine::write_judged).
+enum class WriteVerdict {
+    None,
+    Kept,       // last frame's write lasted
+    Undone,     // the game put the camera back (also a probe write while the fallback runs)
+    Started,    // ... for the last of the writes in a row that start the stick fallback
+    KeptAgain,  // that fallback ended: the game keeps the writes again
+    Ended,      // that fallback ended otherwise (another camera, no readable view, a stick that turns nothing)
 };
 
 // View ids of the core's sensitivity profiles (ADS, ALT_ADS, OTHER): an engine must not give them to its own views.
@@ -102,6 +116,10 @@ public:
     // controller Gyro4All shows (Windows.Gaming.Input sees real devices only). Off by default: a game without that
     // fallback would lose every gamepad.
     virtual bool wgi_falls_back_to_xinput() const { return false; }
+    // The game reads controllers through XInput only, whatever it opens through DirectInput or HID, and looks for them
+    // only at certain moments (at start): any controller is shown as XInput at once, and its slot reads as connected even
+    // before the first frames. Not for games with their own DualSense support.
+    virtual bool reads_xinput_only() const { return false; }
     // Window class of the game's windows, which get WM_DEVICECHANGE when the virtual Xbox controller comes or goes
     // (nullptr = every top-level window of the game thread).
     virtual const wchar_t* window_class() const { return nullptr; }
@@ -141,6 +159,9 @@ public:
     // pumps messages and starts the game later): Gyro4All stays a plain system-DLL proxy there and leaves the session to
     // the game it starts.
     virtual bool is_launcher(const std::wstring& /*exe_path*/) const { return false; }
+    // Game thread: this exe, which the game is starting from its own folder, is another game of a collection (UNCHARTED 4
+    // starts The Lost Legacy from its menu, then closes): it gets the session even after a camera turned here.
+    virtual bool starts_other_game(const std::wstring& /*exe_path*/) const { return false; }
 
     // DllMain: at start the game may open every file of its folder and keep it open without write sharing (GTA V
     // Enhanced), so Gyro4All's settings couldn't be saved: until the first gyro frame, the core holds its INI files open
@@ -181,6 +202,9 @@ public:
     // The yaw (degrees, right) in those angles that the game turned the view by itself since the last frame (its own
     // camera steering), where the engine can read it: without it, steering against the gyro looks like undone writes.
     virtual double game_yaw_turn() const { return 0; }
+    // Game thread, after view_angles and before apply, on each frame with a verdict on the gyro's writes (never None): for
+    // an engine to log what tells the camera or state that undoes them. Diagnostics only.
+    virtual void write_judged(WriteVerdict /*verdict*/) {}
     // The engine reports menus and pauses (EngineFrame in_game/paused/cursor/view_id). False: GyroLib's "menus only"
     // automatic calibration would never run, so the core makes it "any time".
     virtual bool sees_menus() const { return true; }

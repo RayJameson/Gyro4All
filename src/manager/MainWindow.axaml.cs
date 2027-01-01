@@ -34,7 +34,10 @@ public sealed partial class MainWindow : Window
     readonly ManagerSettings _settings = ManagerSettings.Load(DataDir.Root);
     readonly Catalog _catalog;
     readonly Online _online;
-    readonly string _payloadVersion = Installer.VersionOf(Path.Combine(Payload, "x64", "winmm.dll"));
+    // Read beside the window's start: the first time, an antivirus can hold the DLL for a second.
+    readonly Task<string> _readingVersion = Task.Run(() => Installer.VersionOf(Path.Combine(Payload, "x64", "winmm.dll")));
+    string _payloadVersion = "";
+    bool _versionRead;
     List<GameTile> _tiles = [];                     // by name
     ObservableCollection<GameTile> _shown = [];     // those the filter and the tab let through
     GameTile? _selected;
@@ -91,7 +94,8 @@ public sealed partial class MainWindow : Window
         // Named for Chinese: the font Windows would pick by itself may be a Japanese one.
         if (Texts.Language == "zh-CN") FontFamily = new("fonts:Inter#Inter, Microsoft YaHei UI");
         else ClearValue(FontFamilyProperty);
-        VersionLine.Text = TrF($"Manager {ThisVersion}") + "  ·  " + (_payloadVersion.Length > 0 ? TrF($"installs Gyro4All {_payloadVersion}") : Tr("no Gyro4All in its payload folder"));
+        VersionLine.Text = TrF($"Manager {ThisVersion}");
+        if (_versionRead) VersionLine.Text += "  ·  " + (_payloadVersion.Length > 0 ? TrF($"installs Gyro4All {_payloadVersion}") : Tr("no Gyro4All in its payload folder"));
         _filling = true;
         MenuKey.ItemsSource = (string[])[Tr("None"), .. Enumerable.Range(1, 24).Select(n => $"F{n}")];
         _filling = false;
@@ -117,6 +121,8 @@ public sealed partial class MainWindow : Window
     {
         Opened -= OnOpened;
         _ = SelfUpdate.CleanUpAsync(Root, DataDir.Root);
+        (_payloadVersion, _versionRead) = (await _readingVersion, true);
+        ShowFixedTexts();
         await CheckPayloadAsync();
         await ScanAsync();
         await CheckUpdateAsync(asked: false);
@@ -427,7 +433,7 @@ public sealed partial class MainWindow : Window
         _filling = true;
         GameName.Text = game.Name;
         Tags.Children.Clear();
-        foreach (var tag in (string[])[game.Store, game.Tested?.Engine ?? game.ProbeEngine, game.X86 ? "32-bit" : "64-bit"])
+        foreach (var tag in (string[])[game.Store, game.Tested?.Engine ?? game.Engine, game.X86 ? "32-bit" : "64-bit"])
             if (tag.Length > 0) Tags.Children.Add(Chip(Tr(tag), "DimBrush"));
         var (support, color) = game.Support switch { Support.Yes => (Tr("Supported"), "GoodBrush"), Support.Probable => (Tr("Probably supported"), "WarnBrush"), _ => (Tr("Not supported"), "BadBrush") };
         Tags.Children.Add(Chip(support, color));
@@ -480,7 +486,8 @@ public sealed partial class MainWindow : Window
         {
             Support.Yes => Catalog.Shown(game.Tested!.StatusCell),
             Support.Probable when game.HasProfile => Tr("Not in the supported list, but Gyro4All ships a profile for it."),
-            Support.Probable when game.ProbeEngine == "Unity" => Tr("Not in the supported list. It is a Unity game: Gyro4All looks for its camera while you play."),
+            Support.Probable when game.Engine == "Unity" => Tr("Not in the supported list. It is a Unity game: Gyro4All looks for its camera while you play."),
+            Support.Probable when game.Engine == "Unreal Engine 3" => Tr("Not in the supported list. It is an Unreal Engine 3 game: many work without any setup, but not all."),
             Support.Probable => Tr("Not in the supported list. It is an Unreal Engine game: those usually work without any setup."),
             _ when refusal.Length > 0 => refusal,
             _ => Tr("This game isn't supported yet. Ask for it: the project adds new games from these requests."),
@@ -495,7 +502,7 @@ public sealed partial class MainWindow : Window
         MenuKey.SelectedItem = key.Length > 0 ? key : Tr("None");
         MenuKey.IsEnabled = GameSettings.HasMenuKey(game);
         MenuKeyNote.Text = !MenuKey.IsEnabled ? Tr("Start the game once with Gyro4All to change it.") : onPad ? Tr("Start + Select on the controller opens it too.") : key.Length == 0 ? Tr("Nothing opens the panel now.") : "";
-        ProbeHelp.IsVisible = game.ProbeEngine.Length > 0;
+        ProbeHelp.IsVisible = game.HasProbe;
         SetOrHide(Notes, game.Tested is null ? "" : Catalog.Shown(game.Tested.NotesCell));
 
         RemoveButton.IsEnabled = game.Installed;
@@ -884,7 +891,7 @@ public sealed partial class MainWindow : Window
         foreach (var notice in notices)
         {
             // Every user gets the same notices at start: whatever is wrong with one, the manager must not close.
-            try { list.Children.Add(NoticeCard(notice)); }
+            try { list.Children.Add(NoticeCard(notice.In(Texts.Language))); }
             catch (Exception e) { Log.Write($"notice {notice.Id}: {e}"); }
         }
         await AskAsync(Tr("Notices"), new ScrollViewer { Content = list, Width = 720, MaxHeight = 560 }, close: Tr("Close"));

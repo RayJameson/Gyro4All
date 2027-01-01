@@ -25,6 +25,7 @@ struct Settings {
     bool trace = false;            // XInputTrace: log every module that calls XInput (inline hooks on the system DLLs)
     bool export_hooks = false;     // Engine::managed_input: also hook the XInput DLLs' exports (no import table to patch)
     bool refuse_wgi = false;       // Engine::wgi_falls_back_to_xinput: with XInput=2, Windows.Gaming.Input classes refused
+    bool xinput_only = false;      // Engine::reads_xinput_only: any controller is shown at once
     const wchar_t* window_class = nullptr;  // the game's windows (Engine::window_class), nullptr = every top-level one
     void (*controllers_changed)() = nullptr;  // Engine::controllers_changed, after the WM_DEVICECHANGE (game thread)
 };
@@ -79,6 +80,10 @@ void set_neutral(bool neutral);
 // pad, Steam Input), for real XInput slots. Returns true in that second case (the filter works there).
 bool set_buttons(SDL_Gamepad* pad, uint32_t hide, uint32_t tap);
 
+// Game thread: whether GyroLib's Start + Back panel shortcut is hidden from what the game polls (the controller shown as
+// XInput and real XInput controllers, Steam Input's virtual pad included), decided on each poll (menu_chord_filter.hpp).
+void set_menu_chord(bool enabled);
+
 // Game thread, after set_buttons(): while GyroLib's flick stick owns the right stick and set_buttons() returned true,
 // real XInput slots (Steam Input's virtual pad, an Xbox pad) read a centred right stick (its click stays).
 void set_real_stick_hidden(bool hidden);
@@ -91,7 +96,9 @@ void set_stick(float x, float y);
 // Updates the state the game reads and applies its rumble. Returns true while the pad is shown to the game.
 // suppress_right: the stick camera (stick_camera.hpp) turns the camera, so the game reads a centred right stick (as
 // with GyroLib's suppress_native_right_stick; the stick click still reaches it).
-bool frame(gl_context* ctx, gl_sdl* reader, const gl_output& out, bool suppress_right = false);
+// steam_input: Steam Input has the selected controller, whatever pad SDL shows for it (the game's official layout): it is
+// never shown as an Xbox one then, nor later in the session (Steam's endpoint comes and goes with the game's focus).
+bool frame(gl_context* ctx, gl_sdl* reader, const gl_output& out, bool suppress_right, bool steam_input);
 
 // WriteWatch's xi and ri addresses (writewatch.cpp), any thread: the buffer the game last passed to XInputGetState(Ex),
 // and to GetRawInputBuffer or GetRawInputData (RID_INPUT); 0 = none yet. on_stack: it was on the calling thread's stack.

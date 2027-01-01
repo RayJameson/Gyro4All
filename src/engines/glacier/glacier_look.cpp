@@ -24,8 +24,12 @@
 // When gameplay runs: an inline hook on the orbit update (exe+0x52DDE0, the function around its loop, from the exe's
 // unwind table), called every frame while an orbit camera is updated, not in menus, loads or the pause menu (the
 // player's locomotion update, used before, stops indoors). The view's angles for the status line: the derived view component of the Gameplay World (+0x88: +0x10C yaw, +0x110 pitch, radians; up negative).
+// The game can also set the active camera's angles itself, every frame, for a while (exe+0x53A960, from its input queue,
+// after the gyro frame and before the orbit update: about 4 s when the framing changes while hanging from a ledge),
+// to what the last update left. The orbit update's hook then writes the gyro's again (angle_hold.hpp).
 #include "glacier_look.hpp"
 
+#include "angle_hold.hpp"
 #include "dinputpad.hpp"
 #include "hooks.hpp"
 #include "log.hpp"
@@ -91,11 +95,25 @@ constexpr uint8_t kLookAtMask[] = {
     0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF,
     0xFF, 0xFF};
 
+// The inspected object's component of the player, written while it is there (exe+0x1998E96, build of 2026-12): mov
+// r10,[rip+Gameplay World] ... mov rax,[rax+678h] (bitset) ... imul rdx,[rcx+17F0h]; mov rcx,[rcx+17E8h] (component).
+constexpr uint8_t kInspectCode[] = {
+    0x4C, 0x8B, 0x15, 0x00, 0x00, 0x00, 0x00, 0x0F, 0xB7, 0xCB, 0x8B, 0xD1, 0x83, 0xE1, 0x3F, 0x48, 0xC1, 0xEA, 0x06,
+    0x49, 0x8B, 0x42, 0x38, 0x0F, 0xB6, 0xC9, 0x48, 0x8B, 0x80, 0x78, 0x06, 0x00, 0x00, 0x48, 0x8B, 0x04, 0xD0, 0x48,
+    0x0F, 0xA3, 0xC8, 0x73, 0x22, 0x49, 0x8B, 0x4A, 0x08, 0x41, 0x0F, 0xB6, 0x44, 0xF6, 0x25, 0x0F, 0xB7, 0xD3, 0x48,
+    0x0F, 0xAF, 0x91, 0xF0, 0x17, 0x00, 0x00, 0x48, 0x8B, 0x89, 0xE8, 0x17, 0x00, 0x00};
+constexpr uint8_t kInspectMask[] = {
+    0xFF, 0xFF, 0xFF, 0x00, 0x00, 0x00, 0x00, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF,
+    0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF,
+    0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF,
+    0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF};
+
 constexpr uintptr_t kComponents = 0x08;  // [world]+8: the component table
 constexpr uintptr_t kDerived = 0x88, kDerivedYaw = 0x10C;  // Gameplay World: the derived view (yaw, pitch)
 constexpr uintptr_t kOrbit = 0x500, kLimits = 0x558;        // camera world: orbit state, its limits
 constexpr uintptr_t kTransform = 0x30, kTransformPos = 0x10;  // camera world: {quat, pos} per entity
 constexpr uintptr_t kLookAtPoint = 0x1A50, kBitsets = 0x38, kLookAtBits = 0x720;  // the point; [world+38h]+720h: who has one
+constexpr uintptr_t kInspectBits = 0x678;  // Gameplay World: [world+38h]+678h: who is inspecting an object (the player: entity 0)
 constexpr uintptr_t kActiveHandle = 4;                       // [active]+4: the active camera's handle
 constexpr double kRad = 3.14159265358979323846 / 180.0, kPi = 3.14159265358979323846;
 constexpr ULONGLONG kLiveMs = 250;
@@ -113,6 +131,7 @@ using Update = uintptr_t (*)(uintptr_t, uintptr_t, uintptr_t, uintptr_t);
 Update g_update = nullptr;
 uintptr_t g_world = 0, g_camera_world = 0, g_active = 0;  // the globals holding them
 bool g_installed = false;
+bool g_inspect_known = false;  // kInspectBits is this build's
 
 uintptr_t component(uintptr_t world_global, uintptr_t kind, uint32_t entity);
 
@@ -203,6 +222,55 @@ uintptr_t active_orbit(Limits& limits, uint32_t& handle) {
     return orbit_of(handle, limits);
 }
 
+// The active camera's angles around each orbit update, for the times the game sets them itself.
+AngleHold g_hold;
+uint32_t g_hold_camera = 0;     // the camera g_hold follows, 0 if none
+ULONGLONG g_hold_start = 0;     // when the game started setting its angles, 0 if it isn't
+int g_hold_lines = 0;
+constexpr ULONGLONG kHoldLogMs = 250;
+constexpr int kHoldLines = 100;
+
+void hold_end(ULONGLONG now) {
+    if (g_hold_start && now - g_hold_start >= kHoldLogMs && g_hold_lines < kHoldLines) {
+        log("glacier: the game set camera %08X's angles itself for %llu ms: the gyro's turn was written again", g_hold_camera,
+            now - g_hold_start);
+        if (++g_hold_lines == kHoldLines) log("glacier: further angles set by the game not logged");
+    }
+    g_hold_start = 0;
+}
+
+// Before the orbit update.
+void hold_before(ULONGLONG now) {
+    Limits limits{};
+    uint32_t handle = 0;
+    const uintptr_t orbit = active_orbit(limits, handle);
+    OrbitAngles angles;
+    if (!orbit || handle != g_hold_camera || !mem::guarded_copy(&angles, orbit + offsetof(Orbit, yaw), sizeof angles)) {
+        hold_end(now);
+        g_hold_camera = 0;
+        return;
+    }
+    if (g_hold.before_update(angles))
+        mem::guarded_store(orbit + offsetof(Orbit, yaw), &angles, sizeof angles);
+    if (!g_hold.held()) hold_end(now);
+    else if (!g_hold_start) g_hold_start = now;
+}
+
+// After it: the angles it left, the base of the next frame's turn.
+void hold_after() {
+    Limits limits{};
+    uint32_t handle = 0;
+    const uintptr_t orbit = active_orbit(limits, handle);
+    OrbitAngles angles;
+    if (!orbit || !mem::guarded_copy(&angles, orbit + offsetof(Orbit, yaw), sizeof angles)) {
+        g_hold_camera = 0;
+        return;
+    }
+    if (handle != g_hold_camera) g_hold = {};
+    g_hold_camera = handle;
+    g_hold.updated(angles);
+}
+
 uintptr_t hooked_update(uintptr_t a, uintptr_t b, uintptr_t c, uintptr_t d) {
     g_last_update = GetTickCount64();
     if (a != g_cameras) {
@@ -212,7 +280,10 @@ uintptr_t hooked_update(uintptr_t a, uintptr_t b, uintptr_t c, uintptr_t d) {
         g_cameras_changes += g_cameras != 0;
         g_cameras = a;
     }
-    return g_update(a, b, c, d);
+    hold_before(g_last_update);
+    const uintptr_t result = g_update(a, b, c, d);
+    hold_after();
+    return result;
 }
 
 // The start of the function around code_at, from the exe's unwind table (following chained fragments), 0 if none.
@@ -239,6 +310,8 @@ bool install() {
         log("glacier: this build's look-at cameras aren't known: no gyro");
         return false;
     }
+    g_inspect_known = g_world && data_from_code(kInspectCode, kInspectMask, sizeof kInspectCode, "the Gameplay World (inspected object)") == g_world;
+    if (!g_inspect_known) log("glacier: this build's object inspection isn't known: the gyro stays on in it");
     const uintptr_t update = loop ? function_start(loop) : 0;
     if (update) log("glacier: the orbit update at %s", mem::module_offset(update).c_str());
     if (!update || !g_world || !g_camera_world || !g_active) {
@@ -263,6 +336,14 @@ bool install() {
 bool installed() { return g_installed; }
 
 bool live() { return g_installed && g_last_update && GetTickCount64() - g_last_update < kLiveMs; }
+
+bool inspecting() {
+    const uintptr_t world = g_inspect_known ? mem::rdp(g_world) : 0;
+    const uintptr_t bitsets = world ? mem::rdp(world + kBitsets) : 0;
+    const uintptr_t bits = bitsets ? mem::rdp(bitsets + kInspectBits) : 0;
+    uint64_t word = 0;
+    return bits && mem::rd(bits, word) && (word & 1);
+}
 
 bool view(double& pitch, double& yaw) { return g_installed && read_view(pitch, yaw); }
 
@@ -685,6 +766,9 @@ bool turn(double pitch, double yaw) {
     aim_frame(handle, now, sample);
     PointTurn pt;
     const bool turned = !std::isnan(turn_camera(handle, orbit, limits, pitch, yaw, &pt));
+    OrbitAngles written;
+    if (turned && handle == g_hold_camera && mem::guarded_copy(&written, orbit + offsetof(Orbit, yaw), sizeof written))
+        g_hold.turned(written);
     aim_turned(pt, pitch, yaw);
     return turned;
 }

@@ -513,6 +513,30 @@ public sealed class ManagerTests : IDisposable
     }
 
     [Fact]
+    public void Two_records_of_a_game_and_Epics_tools()
+    {
+        static Game Of(string dir, string store = "Steam", string id = "") => new() { Name = "x", Store = store, InstallDir = dir, StoreId = id };
+        Assert.True(Scanner.SameGame(Of(@"Z:\home\a\.steam\steam\steamapps\common\G", id: "7"), Of(@"Z:\home\a\.local\share\Steam\steamapps\common\G", id: "7")));
+        Assert.True(Scanner.SameGame(Of(@"D:\Games\GTA", id: "7"), Of(@"d:\games\gta\GTAIV", "Rockstar")));
+        Assert.True(Scanner.SameGame(Of(@"D:\Games\GTA\GTAIV", "Rockstar"), Of(@"D:\Games\GTA", id: "7")));
+        Assert.False(Scanner.SameGame(Of(@"D:\Games\GTA", id: "7"), Of(@"D:\Games\GTA 2", id: "8")));
+        Assert.False(Scanner.SameGame(Of(@"D:\A", "GOG", "7"), Of(@"D:\B", "Epic", "7")));
+        Assert.True(Scanner.IsEpicTool("UE_5.6", []) && Scanner.IsEpicTool("abc", ["public", "plugins/engine"]) && Scanner.IsEpicTool("abc", ["engines"]));
+        Assert.False(Scanner.IsEpicTool("Fortnite", ["public", "games", "applications"]) || Scanner.IsEpicTool("abc", []));
+    }
+
+    [Fact]
+    public void A_folder_link_is_not_followed()
+    {
+        Exe("a/Game.exe");
+        Exe("other/Elsewhere-Win64-Shipping.exe");
+        using (var link = System.Diagnostics.Process.Start(new System.Diagnostics.ProcessStartInfo("cmd.exe", $"/c mklink /J \"{At("a/link")}\" \"{At("other")}\"") { CreateNoWindow = true })!) link.WaitForExit();
+        Assert.True(File.Exists(At("a/link/Elsewhere-Win64-Shipping.exe")));
+        Assert.Equal([At("a/Game.exe")], ExeFinder.Find(At("a"), "Game", null, Real).Exes);
+        Directory.Delete(At("a/link"));
+    }
+
+    [Fact]
     public void A_stores_damaged_record_does_not_hide_the_others()
     {
         foreach (var name in (string[])["1", "2", "3", "4"]) Write($"records/{name}.item", name == "2" ? "{ \"half" : name == "4" ? "[]" : "{ \"a\": 1 }");
@@ -583,8 +607,16 @@ public sealed class ManagerTests : IDisposable
             """;
         Assert.Equal([("half", false), ("http", false), ("ok", true)], Online.ParseNotices(bad, new(1, 16, 0), default).Select(n => (n.Id, n.Link is not null)));
         // The published file itself must always parse, with no id used twice: a seen id hides the second.
-        var published = Online.ParseNotices(File.ReadAllText(Here("online-notices.json")), new(1, 16, 0), default);
+        var published = Online.ParseNotices(File.ReadAllText(Here("online-notices.json")), new(999, 0, 0), default);
         Assert.Equal(published.Count, published.Select(n => n.Id).Distinct().Count());
+        Assert.All(published.SelectMany(n => n.Translations?.Keys.ToArray() ?? []), code => Assert.Contains(code, Texts.Languages.Select(l => l.Code)));
+        // A button named in bold is called in each translation as in the window (other bold text is free).
+        foreach (var notice in published)
+            foreach (var code in notice.Translations?.Keys.ToArray() ?? [])
+                Assert.All(Bold(notice.Text).Where(Texts.Table.ContainsKey), name => Assert.Contains(Texts.Table[name][code], Bold(notice.In(code).Text)));
+        static IEnumerable<string> Bold(string text) => Markdown.Parse(text).SelectMany(l => l.Spans).Where(s => s.Bold).Select(s => s.Text);
+        var translated = Online.ParseNotices("""[ { "id": "a", "title": "A", "text": "x", "translations": { "ru": { "title": "Б" }, "de": null } } ]""", new(1, 16, 0), default)[0];
+        Assert.Equal(("Б", "x", "A", "A"), (translated.In("ru").Title, translated.In("ru").Text, translated.In("de").Title, translated.In("fr").Title));
     }
 
     [Fact]
@@ -692,7 +724,8 @@ public sealed class ManagerTests : IDisposable
     public void Report_hides_the_linux_home()
     {
         Assert.Equal(@"Z:\home\%USER%\.local\x, /home/%USER%/y and Z:\run\media\%USER%\card", Report.Scrub(@"Z:\home\someone\.local\x, /home/someone/y and Z:\run\media\someone\card", ""));
-        Assert.Equal("https://example.org/home/page", Report.Scrub("https://example.org/home/page", ""));
+        Assert.Equal(@"Z:\var\home\%USER%\x, /var/home/%USER%/y and /media/%USER%/disk", Report.Scrub(@"Z:\var\home\someone\x, /var/home/someone/y and /media/someone/disk", ""));
+        foreach (var page in (string[])["https://example.org/home/page", "https://example.org/media/page"]) Assert.Equal(page, Report.Scrub(page, ""));
     }
 
     [Fact]
@@ -762,6 +795,8 @@ public sealed class ManagerTests : IDisposable
         var buttons = GameSettings.All.Single(s => s.Key == "GyroOffButtons");
         Assert.Equal(("", ""), (buttons.Problem("rb, Triangle"), buttons.Problem("")));
         Assert.Contains("\"Foo\"", buttons.Problem("RB,Foo"));
+        var y = PadButtons.Index("Y");
+        Assert.Equal(("Y", "RB,Y", "RB,Foo", ""), (PadButtons.Toggle("", y), PadButtons.Toggle("RB, ", y), PadButtons.Toggle("RB, triangle,Foo,Y", y), PadButtons.Toggle("Y", y)));
         var levels = GameSettings.All.Single(s => s.Key == "ZoomLevelsFOV");
         Assert.Equal("", levels.Problem("55, 30.5"));
         Assert.Contains("\"x\"", levels.Problem("55,x"));
@@ -773,16 +808,20 @@ public sealed class ManagerTests : IDisposable
         Exe("a/Plain.exe");
         Exe("b/Proj/Binaries/Win64/Renamed.exe");
         Write("b/Proj/Content/Paks/x.pak", "");
-        Exe("c/Old/Binaries/Win64/Unreal3.exe");
+        Exe("c/Old/Binaries/Win64/Other.exe");
+        Exe("f/Binaries/Win32/Unreal3.exe");
+        Write("f/WillowGame/CookedPCConsole/x.upk", "");
         Exe("d/Made.exe");
         Write("d/Made_Data/app.info", "");
         Exe("e/Made.exe");
         Write("e/Made_Data/app.info", "");
         Write("e/EasyAntiCheat/x.txt", "");
-        (string, Support) Of(string dir, string name) { var game = Describe(dir, name); return (game.ProbeEngine, game.Support); }
+        (string, Support) Of(string dir, string name) { var game = Describe(dir, name); return (game.Engine, game.Support); }
         Assert.Equal(("", Support.No), Of("a", "Nobody Knows It"));
         Assert.Equal(("Unreal Engine", Support.Probable), Of("b", "Nobody Knows It"));
         Assert.Equal(("", Support.No), Of("c", "Nobody Knows It"));
+        Assert.Equal(("Unreal Engine 3", Support.Probable), Of("f", "Nobody Knows It"));
+        Assert.False(Describe("f", "Nobody Knows It").HasProbe);
         Assert.Equal(("Unity", Support.Probable), Of("d", "Nobody Knows It"));
         Assert.Equal(("Unity", Support.No), Of("e", "Nobody Knows It"));  // refused: anti-cheat, not listed
         var listed = Describe("a", "Nobody Knows It");

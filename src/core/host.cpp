@@ -7,8 +7,10 @@
 #include "deps.hpp"
 #include "engine.hpp"
 #include "fov.hpp"
+#include "gyrolib_file.hpp"
 #include "hooks.hpp"
 #include "log.hpp"
+#include "menu_chord_filter.hpp"
 #include "menu_chord.hpp"
 #include "longpress.hpp"
 #include "com.hpp"
@@ -31,6 +33,7 @@
 #include "util.hpp"
 #include "crashlog.hpp"
 #include "writewatch.hpp"
+#include "wgipad.hpp"
 #include "xinput.hpp"
 #include "zoom.hpp"
 
@@ -130,6 +133,8 @@ struct ZoomReport {
     double current = 0, reference = 0, scale = 1;
     bool vertical = false;
 } g_zoom_report;
+ZoomHold g_zoom_hold;
+uint64_t g_zoom_held = 0;  // frames since the last status block that took the FOVs of an earlier one
 bool manual_zoom() { return g_zoom.aim >= 0 && !g_zoom.levels.empty(); }
 FILETIME g_mod_ini_time{}, g_profile_ini_time{};
 // StickCameraPassButtons: held longer than kPassMs, the right stick goes to the game (a weapon wheel on R1).
@@ -378,18 +383,25 @@ void mark_touch_sensors() {
     SDL_free(ids);
 }
 
-// Under Wine/Proton a Valve controller read through hidraw (PROTON_ENABLE_HIDRAW: the Steam Deck's own, or a Steam
-// Controller) reaches GyroLib's SDL as a controller of its own, with its gyro, next to Steam's virtual pad for it
-// ("Steam Controller": a Steam handle, no sensors). The panel then lists two controllers, the real one not being under
-// Steam Input (no Steam Input mouse row) and the virtual pad having no gyro. GyroLib pairs a virtual pad with the
-// controller behind it only for its isolated sensor reader's controllers, so we join the two into one, as that pairing
-// would: the virtual pad's endpoint takes the real controller's physical identity. GyroLib's SDL keeps an association
-// made by the host when it refreshes its pads.
+// A Valve controller can reach GyroLib's SDL as a controller of its own, with its gyro, next to Steam's virtual pad for
+// it ("Steam Controller": a Steam handle, no sensors): on Windows a Steam Controller shown by unhide_steam_controller,
+// under Wine/Proton one read through hidraw (PROTON_ENABLE_HIDRAW: the Steam Deck's own, or a Steam Controller). The
+// panel then lists two controllers, the real one not being under Steam Input (no Steam Input mouse row) and the virtual
+// pad having no gyro. GyroLib pairs a virtual pad with the controller behind it only for its isolated sensor reader's
+// controllers, so we join the two into one, as that pairing would: the virtual pad's endpoint takes the real controller's
+// physical identity. GyroLib's readers keep an association made by the host when they refresh their controllers.
+// Under a game's official Steam Input layout Steam makes no virtual pad: the second one is then the endpoint of the
+// game's own Steam Input ("Steam Input controller", The Last of Us Part II), joined the same way when it is the only one.
+// That endpoint may be another controller's (a DualSense through Steam Input beside the Steam Controller): the type Steam
+// gives it tells, legacy_steam::other_makers_pad.
 // Within one family of controllers (products), the real one has no Steam handle and the virtual one has one. Their IDs
 // can differ: Steam's virtual pad for a Steam Controller on Bluetooth (28DE:1303) reports the wired one's (28DE:1302).
+namespace legacy_steam {
+bool other_makers_pad();
+}
 void join_with_virtual_pad(gl_context* ctx, gl_sdl* reader, std::span<const std::uint16_t> products, const char* name) {
     uint64_t real = 0, virtual_pad = 0;
-    int reals = 0, virtual_pads = 0, count = 0;
+    int reals = 0, virtual_pads = 0, api_pads = 0, count = 0;
     SDL_JoystickID* ids = SDL_GetGamepads(&count);
     if (!ids) return;
     for (int i = 0; i < count; ++i) {
@@ -407,23 +419,33 @@ void join_with_virtual_pad(gl_context* ctx, gl_sdl* reader, std::span<const std:
         }
     }
     SDL_free(ids);
-    if (reals != 1 || virtual_pads != 1) return;  // none of them, or no telling which belongs to which
+    if (reals != 1 || virtual_pads > 1) return;  // none of them, or no telling which belongs to which
+    const bool through_api = virtual_pads == 0;
     uint64_t real_group = 0, virtual_group = 0;
     for (uint32_t i = 0, n = gl_endpoint_count(ctx); i < n; ++i) {
         gl_endpoint e{};
         if (gl_get_endpoint(ctx, i, &e) != GL_OK || !e.connected) continue;
+        if (through_api && e.source == GL_SOURCE_STEAM) {
+            virtual_pad = e.id;
+            ++api_pads;
+        }
         if (e.id == real) real_group = e.physical_id;
         if (e.id == virtual_pad) virtual_group = e.physical_id;
     }
+    if (through_api && api_pads != 1) return;
     if (!real_group || !virtual_group || real_group == virtual_group) return;
+    for (uint32_t i = 0, n = through_api ? gl_endpoint_count(ctx) : 0; i < n; ++i) {
+        gl_endpoint e{};  // already another controller's (a Steam Deck next to a Steam Controller): left there
+        if (gl_get_endpoint(ctx, i, &e) == GL_OK && e.connected && e.id != virtual_pad && e.physical_id == virtual_group) return;
+    }
+    if (through_api && legacy_steam::other_makers_pad()) return;
     if (gl_associate_endpoint(ctx, virtual_pad, real_group) == GL_OK)
-        log("gyro: Wine: Steam's virtual pad joined with %s (one controller in the panel)", name);
+        log("gyro: %s joined with %s (one controller in the panel)",
+            through_api ? "the game's Steam Input controller" : "Steam's virtual pad", name);
 }
 
 void join_valve_pads_with_virtual_pads(gl_context* ctx, gl_sdl* reader) {
-    static const bool wine = host::under_wine();
     static uint64_t next_scan_ns = 0;
-    if (!wine) return;
     const uint64_t now_ns = SDL_GetTicksNS();
     if (now_ns < next_scan_ns) return;
     next_scan_ns = now_ns + 500'000'000;  // GyroLib's own enumeration period
@@ -432,8 +454,10 @@ void join_valve_pads_with_virtual_pads(gl_context* ctx, gl_sdl* reader) {
     join_with_virtual_pad(ctx, reader, kClassicSteamControllerProducts, "the classic Steam Controller itself");
 }
 
-// A pad of GyroLib's selected controller that is Steam's virtual pad (it has a Steam handle): the controller is under
-// Steam Input even when the pad Gyro4All reads is its physical one (join_with_virtual_pad).
+// GyroLib's selected controller is under Steam Input, by the rule that shows its Steam Input mouse row: one of its
+// endpoints comes from the game's own Steam Input (the game's official layout: SDL may see no pad at all, The Last of Us
+// Part II), or is Steam's virtual pad (it has a Steam handle), even when the pad Gyro4All reads is the physical one
+// (join_with_virtual_pad).
 bool selected_group_under_steam_input(gl_context* ctx, gl_sdl* reader) {
     static uint64_t next_scan_ns = 0;
     static bool result = false;
@@ -442,8 +466,15 @@ bool selected_group_under_steam_input(gl_context* ctx, gl_sdl* reader) {
     next_scan_ns = now_ns + 250'000'000;
     result = false;
     const uint64_t group = gl_get_selected_device(ctx);
+    if (!group) return result;
+    for (uint32_t e = 0, n = gl_endpoint_count(ctx); e < n && !result; ++e) {
+        gl_endpoint info{};
+        result = gl_get_endpoint(ctx, e, &info) == GL_OK && info.connected && info.physical_id == group &&
+                 info.source == GL_SOURCE_STEAM;
+    }
+    if (result) return result;
     int count = 0;
-    SDL_JoystickID* ids = group ? SDL_GetGamepads(&count) : nullptr;
+    SDL_JoystickID* ids = SDL_GetGamepads(&count);
     if (!ids) return result;
     for (int i = 0; i < count && !result; ++i) {
         SDL_Gamepad* pad = SDL_GetGamepadFromID(ids[i]);
@@ -660,16 +691,24 @@ void register_views() {
     sync_zoom_support(views);
 }
 
-// We unhide the real Steam Controller (1302/1304) from SDL so GyroLib
+// We unhide the real Steam Controller (1302-1305: every connection) from SDL so GyroLib
 // can read its grip and stick touch sensors, while the game continues using Steam's virtual gamepad.
 // This is needed because Steam Input can't be disabled and its virtual pad doesn't
 // expose these sensors.
 void unhide_steam_controller() {
-    // We match Steam's "0xVVVV/0xPPPP" entries upper-cased against the wired and puck IDs,
+    // We match Steam's "0xVVVV/0xPPPP" entries upper-cased against the IDs of kSteamControllerProducts,
     // because Steam writes them in lower case.
-    constexpr std::array<std::string_view, 2> kSteamControllerIds = {"0X28DE/0X1302", "0X28DE/0X1304"};
+    constexpr std::array<std::string_view, 4> kSteamControllerIds = {"0X28DE/0X1302", "0X28DE/0X1303", "0X28DE/0X1304",
+                                                                     "0X28DE/0X1305"};
 
-    std::array<char, 4096> ignore_list{};
+    // What SDL needs to show Steam's virtual pad with its Steam handle.
+    const auto is_set = [](const char* name) { return GetEnvironmentVariableA(name, nullptr, 0) > 1 ? "set" : "not set"; };
+    log("gyro: Steam's launch environment: SteamVirtualGamepadInfo %s, SDL_GAMECONTROLLER_ALLOW_STEAM_VIRTUAL_GAMEPAD %s, "
+        SDL_HINT_GAMECONTROLLER_IGNORE_DEVICES " %s",
+        is_set("SteamVirtualGamepadInfo"), is_set("SDL_GAMECONTROLLER_ALLOW_STEAM_VIRTUAL_GAMEPAD"),
+        is_set(SDL_HINT_GAMECONTROLLER_IGNORE_DEVICES));
+
+    std::vector<char> ignore_list(32768);  // the longest an environment variable can be
 
     const DWORD length = GetEnvironmentVariableA(SDL_HINT_GAMECONTROLLER_IGNORE_DEVICES, ignore_list.data(),
                                                  static_cast<DWORD>(ignore_list.size()));
@@ -960,20 +999,24 @@ void load_zoom(const char* why) {
 
 // Before every gl_update: the FOVs for GyroLib's zoom compensation in the active view, with ZoomStrength applied. The
 // engine's (the game's own FOV) unless ZoomSource=Manual; else, in the default view and its sensitivity profiles, the
-// manual zoom level's, ramped. Nothing reported: GyroLib leaves the gyro unscaled this update.
+// manual zoom level's, ramped. Nothing reported: GyroLib leaves the gyro unscaled this update, so a frame the engine couldn't
+// read takes the last FOVs (ZoomHold).
 void report_zoom(const EngineFrame& f, uint32_t view, bool default_view, uint64_t now_ns) {
     const int level = g_zoom_levels.level();
     const double level_fov = level ? g_zoom.levels[size_t(level - 1)] : g_zoom.reference;
     const double manual_scale = g_zoom_ramp.step(zoom_scale(level_fov, g_zoom.reference), now_ns, g_zoom.ramp_ns);
     g_zoom_report = {};
     if (!view) return;
+    std::optional<ZoomHold::Fovs> read;
+    if (f.zoom_fov && fov::is_valid(f.zoom_fov->current_vertical) && fov::is_valid(f.zoom_fov->reference_vertical))
+        read = ZoomHold::Fovs{f.zoom_fov->current_vertical, f.zoom_fov->reference_vertical};
+    const auto game = g_zoom_hold.step(read, now_ns);
     double current = 0, reference = 0;
-    if (!g_zoom.manual_only && f.zoom_fov && fov::is_valid(f.zoom_fov->current_vertical) &&
-        fov::is_valid(f.zoom_fov->reference_vertical)) {
-        reference = f.zoom_fov->reference_vertical;
-        current = strengthened_fov(f.zoom_fov->current_vertical, reference, g_zoom.strength);
-        g_zoom_report = {"the game's", view, f.zoom_fov->current_vertical, reference,
-                         zoom_scale(f.zoom_fov->current_vertical, reference, g_zoom.strength), true};
+    if (!g_zoom.manual_only && game) {
+        g_zoom_held += game->held;
+        reference = game->reference;
+        current = strengthened_fov(game->current, reference, g_zoom.strength);
+        g_zoom_report = {"the game's", view, game->current, reference, zoom_scale(game->current, reference, g_zoom.strength), true};
     } else if (manual_zoom() && default_view) {
         // The tan ratio is the same for horizontal and vertical FOVs: 16:9 only makes them valid vertical FOVs.
         reference = fov::vertical_from_horizontal(g_zoom.reference, 16.0 / 9);
@@ -1029,7 +1072,9 @@ void check_settings_file() {
     }
     if (CompareFileTime(&data.ftLastWriteTime, &g_ini_time) != 0) {
         g_ini_time = data.ftLastWriteTime;
-        const int32_t r = gl_load_settings(g_gyro->get(), path);
+        const std::string ini = path;  // GyroLib's own string changes in the calls below
+        if (gyrolib_file_is_current(g_gyro->get(), ini)) return;  // its own save (the panel): a load would drop the learned bias
+        const int32_t r = gl_load_settings(g_gyro->get(), ini.c_str());
         log("gyro: gyrolib.ini changed, reloaded (result %d)", r);
     }
 }
@@ -1094,11 +1139,12 @@ void status() {
         double on = 0;
         gl_setting_get_effective(g_gyro->get(), key, &on);
         log("status: zoom: %s field of view %.1f, unzoomed %.1f (%s degrees)%s, gyro x%.3f at ZoomStrength %.0f%%, "
-            "Adapt to Zoom %s in view %u",
+            "Adapt to Zoom %s in view %u, %llu frames without a reading",
             z.source, z.current, z.reference, z.vertical ? "vertical" : "horizontal",
             z.vertical ? "" : std::format(", level {}", g_zoom_levels.level()).c_str(), z.scale, g_zoom.strength * 100,
-            on != 0 ? "on" : "off", z.view);
+            on != 0 ? "on" : "off", z.view, static_cast<unsigned long long>(g_zoom_held));
     }
+    g_zoom_held = 0;
     g_engine->status_details();
     Delivery& m = g_delivery;
     const uint64_t now_ns = SDL_GetTicksNS();
@@ -1342,8 +1388,14 @@ bool has_accessor(HMODULE steam) {
 
 std::atomic<bool> g_faulted{false};  // an access violation in the game's Steam DLL: the reader reports nothing more
 
+// SteamAPI_Shutdown frees steamclient's DLL, and with it the object behind g_input, while the game's window can still pump
+// messages, so Gyro4All's frames still run. It sets the user to 0: checked right before every call. The __try isn't enough,
+// a game with its own vectored handler takes the access violation as a crash (Cyberpunk 2077, on closing).
+Handle_t g_user = nullptr;  // SteamAPI_GetHSteamUser: only reads a variable of the game's Steam DLL
+bool steam_up() { return !g_user || g_user() != 0; }
+
 int connected(uint64_t* all) {
-    if (g_faulted) return 0;
+    if (g_faulted || !steam_up()) return 0;
     __try {
         return g_connected(g_input, all);
     } __except (EXCEPTION_EXECUTE_HANDLER) {
@@ -1353,7 +1405,7 @@ int connected(uint64_t* all) {
 }
 
 bool read_motion(uint64_t handle, MotionData* m) {
-    if (g_faulted) return false;
+    if (g_faulted || !steam_up()) return false;
     __try {
         *m = g_motion(g_input, handle);
         return true;
@@ -1361,6 +1413,34 @@ bool read_motion(uint64_t handle, MotionData* m) {
         g_faulted = true;
         return false;
     }
+}
+
+using InputType_t = int(__cdecl*)(void* input, uint64_t handle);
+int input_type(InputType_t type, uint64_t handle) {
+    __try {
+        return type(g_input, handle);
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        g_faulted = true;
+        return 0;
+    }
+}
+
+// Whether the only controller of the game's Steam Input is known to be no Valve one (ESteamInputType: 2-3 Xbox, 5-13
+// PlayStation, Switch and mobile). Unknown, generic and newer types say nothing: false, as when it can't be asked.
+bool other_makers_pad() {
+    uint64_t all[16] = {};
+    if (!g_input || !g_connected || connected(all) != 1) return false;
+    const HMODULE steam = GetModuleHandleW(L"" G4A_STEAM_API);
+    const auto type = steam ? reinterpret_cast<InputType_t>(GetProcAddress(steam, "SteamAPI_ISteamInput_GetInputTypeForHandle"))
+                            : nullptr;
+    if (!type) return false;
+    const int kind = input_type(type, all[0]);
+    const bool other = kind == 2 || kind == 3 || (kind >= 5 && kind <= 13);
+    static int logged = -1;
+    if (std::exchange(logged, kind) != kind)
+        log("gyro: the game's Steam Input controller is of type %d: %s", kind,
+            other ? "another maker's, not joined with the Valve one" : "may be the Valve one");
+    return other;
 }
 
 uint32_t GL_CALL handles(void*, uint64_t* out, uint32_t capacity) {
@@ -1462,6 +1542,7 @@ bool g_nav_seen = false;
 // game calls Steam Input through the interface object (C++ virtuals), not the flat functions Gyro4All calls, so the
 // object gets a private vtable (com::make_private) with these two slots replaced; Gyro4All's own reads (t_ours) pass.
 std::atomic<bool> g_block_game{false};
+std::atomic<uint32_t> g_held_reads{0}, g_held_inputs{0};  // the game's reads while blocked, and those with some input
 ThreadValue<bool> t_ours;
 // The virtuals return their struct through a hidden pointer (ret), as MSVC does for member functions. x64: one calling
 // convention (__fastcall is it). x86: __thiscall (this in ecx, the rest on the stack, popped by the callee), which a free
@@ -1475,22 +1556,72 @@ ThreadValue<bool> t_ours;
 #endif
 using VDigital_t = DigitalData*(__fastcall*)(void* self G4A_THIS_EDX, DigitalData* ret, uint64_t handle, uint64_t action);
 using VAnalog_t = AnalogData*(__fastcall*)(void* self G4A_THIS_EDX, AnalogData* ret, uint64_t handle, uint64_t action);
-int g_digital_slot = -1, g_analog_slot = -1;
-VDigital_t g_vdigital = nullptr;
-VAnalog_t g_vanalog = nullptr;
+// The two interfaces a game can read its actions through: ISteamInput, and the older ISteamController, still in new DLLs
+// (The Last of Us Part II gets both and reads only the second). Same functions and structs, other vtable slots.
+enum ActionApi { kSteamInputApi, kSteamControllerApi, kActionApis };
+struct ActionReads {
+    int digital_slot = -1, analog_slot = -1;
+    VDigital_t digital = nullptr;
+    VAnalog_t analog = nullptr;
+    bool hooked = false;
+};
+ActionReads g_action_reads[kActionApis];
 
+// GyroLib's Start + Back panel shortcut kept from the game's reads of its Start and Back actions (menu_chord_filter.hpp):
+// the two actions (0 = unknown), whether the shortcut can open the panel, and a filter per controller.
+std::atomic<uint64_t> g_chord_start{0}, g_chord_back{0};
+std::atomic<bool> g_chord_enabled{false};
+std::mutex g_chord_mutex;
+struct ChordPad {
+    uint64_t handle = 0;
+    MenuChordFilter filter;
+};
+ChordPad g_chord_pads[16];
+
+template <ActionApi Api>
 DigitalData* __fastcall hk_vdigital(void* self G4A_THIS_EDX, DigitalData* ret, uint64_t handle, uint64_t action) {
-    DigitalData* r = com::original_of(self, g_digital_slot, g_vdigital)(self G4A_EDX, ret, handle, action);
-    if (!t_ours && g_block_game.load(std::memory_order_relaxed) && r) r->state = false;
+    const auto original = com::original_of(self, g_action_reads[Api].digital_slot, g_action_reads[Api].digital);
+    DigitalData* r = original(self G4A_EDX, ret, handle, action);
+    if (t_ours || !r) return r;
+    if (g_block_game.load(std::memory_order_relaxed)) {
+        g_held_reads.fetch_add(1, std::memory_order_relaxed);
+        if (r->state) g_held_inputs.fetch_add(1, std::memory_order_relaxed);
+        r->state = false;
+    }
+    const uint64_t start = g_chord_start.load(std::memory_order_relaxed), back = g_chord_back.load(std::memory_order_relaxed);
+    if (!action || !start || !back || start == back || (action != start && action != back)) return r;
+    DigitalData other{};
+    original(self G4A_EDX, &other, handle, action == start ? back : start);
+    const uint32_t mine = action == start ? MenuChordFilter::kStart : MenuChordFilter::kBack;
+    const uint32_t theirs = mine ^ (MenuChordFilter::kStart | MenuChordFilter::kBack);
+    const uint32_t down = (r->state ? mine : 0) | (other.state ? theirs : 0);
+    MenuChordFilter::Result f;
+    {
+        std::lock_guard lock(g_chord_mutex);
+        ChordPad* pad = nullptr;
+        for (ChordPad& p : g_chord_pads)
+            if (p.handle == handle) pad = &p;
+        for (ChordPad& p : g_chord_pads)
+            if (!pad && !p.handle) pad = &p, p.handle = handle;
+        if (!pad) return r;
+        f = pad->filter.update(down, g_chord_enabled.load(std::memory_order_relaxed), MenuChordFilter::now_ms());
+    }
+    if (f.hide & mine) r->state = false;
+    if ((f.tap & mine) && !g_block_game.load(std::memory_order_relaxed)) r->state = r->active = true;
     return r;
 }
 // A brief right-stick touch the game gets (camera_waits_for_stick): until this time, this deflection.
 std::atomic<uint64_t> g_nudge_until{0};
 std::atomic<float> g_nudge_x{0}, g_nudge_y{0};
+template <ActionApi Api>
 AnalogData* __fastcall hk_vanalog(void* self G4A_THIS_EDX, AnalogData* ret, uint64_t handle, uint64_t action) {
-    AnalogData* r = com::original_of(self, g_analog_slot, g_vanalog)(self G4A_EDX, ret, handle, action);
-    if (!t_ours && g_block_game.load(std::memory_order_relaxed) && r) r->x = r->y = 0;
-    else if (!t_ours && r && action && action == g_analog_actions[kRightStick] &&
+    const auto original = com::original_of(self, g_action_reads[Api].analog_slot, g_action_reads[Api].analog);
+    AnalogData* r = original(self G4A_EDX, ret, handle, action);
+    if (!t_ours && g_block_game.load(std::memory_order_relaxed) && r) {
+        g_held_reads.fetch_add(1, std::memory_order_relaxed);
+        if (r->x != 0 || r->y != 0) g_held_inputs.fetch_add(1, std::memory_order_relaxed);
+        r->x = r->y = 0;
+    } else if (!t_ours && r && action && action == g_analog_actions[kRightStick] &&
              g_now_ns < g_nudge_until.load(std::memory_order_relaxed) && std::fabs(r->x) + std::fabs(r->y) < 0.2f) {
         r->x = g_nudge_x.load(std::memory_order_relaxed);
         r->y = g_nudge_y.load(std::memory_order_relaxed);
@@ -1519,28 +1650,34 @@ int flat_slot(const void* flat) {
     return -1;
 }
 
-void hook_game_reads(void* digital_flat, void* analog_flat) {
-    g_digital_slot = flat_slot(digital_flat);
-    g_analog_slot = flat_slot(analog_flat);
-    if (g_digital_slot < 0 || g_analog_slot < 0 || g_digital_slot > 64 || g_analog_slot > 64) {
-        log("gyro: Steam Input: action data slots not found (%d, %d); the game keeps the controller under the panel",
-            g_digital_slot, g_analog_slot);
+void hook_game_reads(ActionApi api, void* object, void* digital_flat, void* analog_flat) {
+    ActionReads& reads = g_action_reads[api];
+    if (reads.hooked) return;
+    const char* const name = api == kSteamInputApi ? "ISteamInput" : "ISteamController";
+    const int digital = flat_slot(digital_flat), analog = flat_slot(analog_flat);
+    if (digital < 0 || analog < 0 || digital > 64 || analog > 64) {
+        log("gyro: Steam Input: %s action data slots not found (%d, %d); the game keeps the controller under the panel", name,
+            digital, analog);
         return;
     }
-    void** vt = com::vtable_of(g_input);
-    g_vdigital = reinterpret_cast<VDigital_t>(vt[g_digital_slot]);
-    g_vanalog = reinterpret_cast<VAnalog_t>(vt[g_analog_slot]);
-    const com::SlotHook hooks[] = {{g_digital_slot, reinterpret_cast<void*>(&hk_vdigital)},
-                                   {g_analog_slot, reinterpret_cast<void*>(&hk_vanalog)}};
-    const bool ok = com::make_private(g_input, hooks, std::size(hooks));
-    log("gyro: Steam Input: the game's action reads %s (slots %d, %d): held back while a panel captures the controller",
-        ok ? "hooked" : "not hooked", g_digital_slot, g_analog_slot);
+    void** vt = com::vtable_of(object);
+    reads.digital_slot = digital;
+    reads.analog_slot = analog;
+    reads.digital = reinterpret_cast<VDigital_t>(vt[digital]);
+    reads.analog = reinterpret_cast<VAnalog_t>(vt[analog]);
+    const com::SlotHook input_hooks[] = {{digital, reinterpret_cast<void*>(&hk_vdigital<kSteamInputApi>)},
+                                         {analog, reinterpret_cast<void*>(&hk_vanalog<kSteamInputApi>)}};
+    const com::SlotHook controller_hooks[] = {{digital, reinterpret_cast<void*>(&hk_vdigital<kSteamControllerApi>)},
+                                              {analog, reinterpret_cast<void*>(&hk_vanalog<kSteamControllerApi>)}};
+    reads.hooked = com::make_private(object, api == kSteamInputApi ? input_hooks : controller_hooks, std::size(input_hooks));
+    log("gyro: Steam Input: the game's %s action reads %s (slots %d, %d): held back while a panel captures the controller",
+        name, reads.hooked ? "hooked" : "not hooked", digital, analog);
 }
 
 // One guarded call into the game's Steam DLL: an access violation turns the reader off instead of closing the game.
 template <class F>
 bool guarded(F&& call) {
-    if (g_faulted) return false;
+    if (g_faulted || !steam_up()) return false;
     t_ours = true;
     __try {
         call();
@@ -1569,6 +1706,10 @@ bool actions_ready() {
             ++found;
     if (!found) return false;
     g_actions_ready = true;
+    for (size_t i = 0; i < std::size(kButtons); ++i) {  // the panel shortcut's actions (hk_vdigital)
+        if (kButtons[i].ordinal == SDL_GAMEPAD_BUTTON_START && g_digital_actions[i]) g_chord_start = g_digital_actions[i];
+        if (kButtons[i].ordinal == SDL_GAMEPAD_BUTTON_BACK && g_digital_actions[i]) g_chord_back = g_digital_actions[i];
+    }
     log("gyro: Steam Input controls: %d of %zu of the game's action handles found", found, std::size(kButtons) + kAnalogs);
     return true;
 }
@@ -1714,6 +1855,8 @@ void bind_accessor(HMODULE steam) {
     const ULONGLONG now = GetTickCount64();
     if (now < next) return;
     next = now + 1000;
+    g_user = reinterpret_cast<Handle_t>(GetProcAddress(steam, "SteamAPI_GetHSteamUser"));
+    if (!steam_up()) return;
     g_connected = reinterpret_cast<Connected_t>(GetProcAddress(steam, "SteamAPI_ISteamInput_GetConnectedControllers"));
     g_motion = reinterpret_cast<Motion_t>(GetProcAddress(steam, "SteamAPI_ISteamInput_GetMotionData"));
     if (!g_connected || !g_motion) {
@@ -1730,6 +1873,34 @@ void bind_accessor(HMODULE steam) {
         return;
     }
     next = ~0ull;
+}
+
+// The same hold for a game on the accessor route (The Last of Us Part II under its official layout: neither XInput nor a
+// pad to hide, only its actions): hooked the first time a panel takes the controller while Steam Input has one. Which of
+// the two interfaces the game reads isn't known, so both are.
+void hook_accessor_reads() {
+    static bool tried = false;
+    if (tried || g_reader || !g_input || g_faulted) return;
+    uint64_t handles[16] = {};
+    if (connected(handles) <= 0) return;
+    tried = true;
+    const HMODULE steam = GetModuleHandleW(L"" G4A_STEAM_API);
+    if (!steam) return;
+    const auto address = [steam](const char* name) { return reinterpret_cast<void*>(GetProcAddress(steam, name)); };
+    void* digital = address("SteamAPI_ISteamInput_GetDigitalActionData");
+    void* analog = address("SteamAPI_ISteamInput_GetAnalogActionData");
+    if (digital && analog) hook_game_reads(kSteamInputApi, g_input, digital, analog);
+    digital = address("SteamAPI_ISteamController_GetDigitalActionData");
+    analog = address("SteamAPI_ISteamController_GetAnalogActionData");
+    if (!digital || !analog) return;
+    for (int v = 9; v >= 1; --v) {  // a DLL exports one, its own SDK's
+        char name[32];
+        std::snprintf(name, sizeof name, "SteamAPI_SteamController_v%03d", v);
+        const auto accessor = reinterpret_cast<Accessor_t>(GetProcAddress(steam, name));
+        if (!accessor) continue;
+        if (void* const controller = call_accessor(accessor)) hook_game_reads(kSteamControllerApi, controller, digital, analog);
+        return;
+    }
 }
 
 // True when any connected controller's motion differs from the last call's (a new Steam frame), or there is none. Every
@@ -1774,8 +1945,15 @@ void poll_menu_chord(gl_context* ctx, Engine::SteamMenuActions actions, bool foc
             if (g_digital_handle && g_digital && guarded([&] {
                     start_action = g_digital_handle(g_input, actions.start);
                     back_action = g_digital_handle(g_input, actions.back);
-                }) && start_action && back_action)
+                }) && start_action && back_action) {
                 log("panel: Steam Input Start + Back actions ready (%s + %s)", actions.start, actions.back);
+                g_chord_start = start_action;
+                g_chord_back = back_action;
+                // The game's own reads of the two actions (hk_vdigital); the old Steamworks route hooked them already.
+                const auto analog = steam ? GetProcAddress(steam, "SteamAPI_ISteamInput_GetAnalogActionData") : nullptr;
+                if (analog)
+                    hook_game_reads(kSteamInputApi, g_input, reinterpret_cast<void*>(g_digital), reinterpret_cast<void*>(analog));
+            }
         }
         if (start_action && back_action && start_action != back_action) {
             uint64_t handles[16]{};
@@ -1810,6 +1988,14 @@ void* query_input(Handle_t user, FindInterface_t find) {
     }
 }
 
+// The game shut Steam down (it does on closing): the interface is gone. GyroLib's reader checks this itself.
+void drop_after_shutdown() {
+    if (!g_input || steam_up()) return;
+    g_input = nullptr;
+    g_pads_connected = 0;
+    log("gyro: the game shut Steam down: its Steam Input is no longer read");
+}
+
 // Null when the DLL has an accessor (GyroLib's own reader then) or lacks the old route.
 gl_steam* create(HMODULE steam) {
     if (has_accessor(steam)) return nullptr;
@@ -1818,6 +2004,7 @@ gl_steam* create(HMODULE steam) {
     g_connected = reinterpret_cast<Connected_t>(GetProcAddress(steam, "SteamAPI_ISteamInput_GetConnectedControllers"));
     g_motion = reinterpret_cast<Motion_t>(GetProcAddress(steam, "SteamAPI_ISteamInput_GetMotionData"));
     if (!user || !find || !g_connected || !g_motion) return nullptr;
+    g_user = user;
     log("gyro: the game's " G4A_STEAM_API " predates SDK 1.48; asking it for SteamInput001");
     g_input = query_input(user, find);
     log("gyro: SteamInput001 %s", g_input ? "found" : "not available");
@@ -1833,7 +2020,8 @@ gl_steam* create(HMODULE steam) {
     static const gl_steam_provider provider{nullptr, &handles, &motion, &controls};
     gl_steam* reader = gl_steam_create(g_gyro->get(), &provider);
     if (reader) gl_steam_set_button_label_provider(reader, &button_label, nullptr);
-    if (reader && g_digital && g_analog) hook_game_reads(reinterpret_cast<void*>(g_digital), reinterpret_cast<void*>(g_analog));
+    if (reader && g_digital && g_analog)
+        hook_game_reads(kSteamInputApi, g_input, reinterpret_cast<void*>(g_digital), reinterpret_cast<void*>(g_analog));
     return reader;
 }
 }  // namespace legacy_steam
@@ -1904,6 +2092,8 @@ void poll_steam(uint64_t now_ns) {
     // times between two (Horizon Zero Dawn: about 660 polls a second at 145 fps): every poll was a new sample to
     // GyroLib, and the turn came out ~4.7 times too large. Polled only when the first controller's data changed. GyroLib's
     // own reader (newer DLLs) too: DOOM: The Dark Ages turned ~4 times too far under Steam Input (~1040 polls a second).
+    legacy_steam::drop_after_shutdown();
+    if (legacy_steam::g_reader && !legacy_steam::g_input) return;
     if (g_steam) legacy_steam::bind_accessor(GetModuleHandleW(L"" G4A_STEAM_API));
     if ((legacy_steam::g_reader || g_steam) && !legacy_steam::new_steam_frame()) return;
     legacy_steam::g_now_ns = now_ns;
@@ -2100,16 +2290,23 @@ void frame() {
     dinputpad::frame(neutral, pad);
     const unsigned panel_capture = overlay::capture();
     // Held until every button is released after the panel lets go: the press that closed it (cross on its close button,
-    // circle, the shortcut) doesn't reach the game.
+    // circle, the shortcut) doesn't reach the game: neutral follows the SDL controller's buttons, g_nav_buttons the old
+    // Steamworks reader's.
     {
         static bool blocking = false;
-        const bool captured = (panel_capture & GL_OVERLAY_CAPTURE_GAMEPAD) != 0;
+        const bool was_blocking = blocking;
+        const bool captured = neutral || (panel_capture & GL_OVERLAY_CAPTURE_GAMEPAD) != 0;
+        if (captured) legacy_steam::hook_accessor_reads();
         blocking = captured || (blocking && legacy_steam::g_nav_buttons != 0);
         legacy_steam::g_block_game.store(blocking, std::memory_order_relaxed);
+        if (was_blocking && !blocking && legacy_steam::g_action_reads[legacy_steam::kSteamInputApi].hooked)
+            log("panel: while it had the controller, the game's Steam Input action reads held back: %u, %u of them with input",
+                legacy_steam::g_held_reads.exchange(0), legacy_steam::g_held_inputs.exchange(0));
     }
     dinputpad::set_capture((panel_capture & GL_OVERLAY_CAPTURE_MOUSE) != 0, (panel_capture & GL_OVERLAY_CAPTURE_KEYBOARD) != 0);
     // Steam Input's mouse, per GyroLib's input.steam_mouse row (Convert's turn joins the gyro's below).
     double mouse_pitch = 0, mouse_yaw = 0;
+    bool under_steam_input = false;
     {
         steammouse::Frame m;
         m.ctx = g_gyro->get();
@@ -2120,12 +2317,23 @@ void frame() {
         m.panel_mouse = (panel_capture & GL_OVERLAY_CAPTURE_MOUSE) != 0;
         m.legacy_steam = legacy_steam::g_reader && legacy_steam::g_pads_connected > 0;
         m.group_steam = selected_group_under_steam_input(g_gyro->get(), g_input->get());
+        under_steam_input = m.group_steam;
         if (m.legacy_steam || m.group_steam || (pad && SDL_GetGamepadSteamHandle(pad))) nativepad::steam_input_seen();
         steammouse::frame(m, mouse_pitch, mouse_yaw);
     }
     // Long-press blocking: the activation button's press is held back from the game, or given to it as a short tap,
     // wherever the game reads that controller through a path Gyro4All can change.
     const longpress::Mask buttons = longpress::frame(g_gyro->get(), pad, now_ns, host.focused && !neutral, g_long_press);
+    // GyroLib's Start + Back panel shortcut is kept from the game on each of its reads (menu_chord_filter.hpp), not
+    // here: games read on their own threads, ahead of this frame, so a frame-level hide comes after the press.
+    {
+        const bool shortcut = host.focused && !neutral && overlay::available() && gl_get_gamepad_menu_shortcut(g_gyro->get());
+        xinput::set_menu_chord(shortcut);
+        nativepad::set_menu_chord(shortcut);
+        dinputpad::set_menu_chord(shortcut);
+        legacy_steam::g_chord_enabled.store(shortcut, std::memory_order_relaxed);
+        wgipad::frame(shortcut, neutral);
+    }
     const bool real_buttons = xinput::set_buttons(pad, buttons.hide, buttons.tap);
     const bool native_buttons = nativepad::set_buttons(buttons.hide, buttons.tap);
     // Stick camera: in gameplay (the gyro's camera gate, focus, no pause, no panel), unless GyroLib's flick stick uses the
@@ -2141,7 +2349,7 @@ void frame() {
     else if (!pass_since) pass_since = now_ns;
     const bool passing = pass_held && now_ns - pass_since >= kPassMs * 1'000'000;
     const bool stick_want = stick_gameplay && !flick && !passing && !g_stick_fallback.active();
-    const bool xinput_shown = xinput::frame(g_gyro->get(), g_input->get(), out, stick_want);
+    const bool xinput_shown = xinput::frame(g_gyro->get(), g_input->get(), out, stick_want, under_steam_input);
     // The selected pad is a real XInput controller the game polls (Steam Input's virtual pad, an Xbox pad): its right
     // stick is centred for the game while GyroLib's flick stick owns it.
     xinput::set_real_stick_hidden(real_buttons && !xinput_shown && out.suppress_native_right_stick != 0);
@@ -2249,8 +2457,11 @@ void frame() {
                 "can't turn it");
             notify::show(notice::text<notice::Id::NoCameraNoFallback>(), 10);
         }
-    } else if (f.no_camera || f.stick_pitch) {
-        g_stick_fallback.frame_blind(turning && host.focused && !f.paused && !neutral, now_ns);
+    } else if (f.no_camera || f.stick_pitch || f.stick_yaw) {
+        g_stick_fallback.frame_blind(turning && host.focused && !f.paused && !neutral, now_ns,
+                                     f.stick_yaw && !f.no_camera ? "the engine writes the pitch, the yaw goes to the stick "
+                                                                   "(blind: no angles to learn from)"
+                                                                 : nullptr);
     } else {
         double view_pitch = 0, view_yaw = 0;
         uintptr_t camera = 0;
@@ -2276,6 +2487,12 @@ void frame() {
         g_stick_fallback.frame(known, view_pitch, view_yaw, camera, player_stick, now_ns,
                                 known ? g_engine->game_yaw_turn() : 0);
     }
+    if (const WriteVerdict verdict = g_stick_fallback.take_verdict(); verdict != WriteVerdict::None) {
+        if (verdict == WriteVerdict::Started)
+            log("stick fallback:   at that moment: view %u, target %s, %s", f.view_id, f.target.c_str(),
+                g_engine->status_scene().c_str());
+        g_engine->write_judged(verdict);
+    }
     // The stick camera's turn goes with the gyro's (one write; the engine's follow check sees both); the stick fallback
     // judges and owes the gyro's share only.
     double turn_pitch = pitch + stick_pitch + mouse_pitch, turn_yaw = yaw + stick_yaw + mouse_yaw;
@@ -2296,6 +2513,15 @@ void frame() {
             gyro_deg = std::abs(turn_yaw);
         }
         if (gyro_pitch != 0) g_stick_fallback.turn(gyro_pitch, 0, false);
+    } else if (turning && f.stick_yaw && !f.no_camera && (turn_yaw != 0 || turn_pitch != 0)) {
+        // Pitch written by the engine, the gyro's yaw to the blind stick fallback (EngineFrame::stick_yaw).
+        const bool written = turn_pitch != 0 && g_engine->apply(turn_pitch, 0);
+        if (written) {
+            g_applied_this_frame = true;
+            g_applied_pitch += turn_pitch;
+            gyro_deg = std::abs(turn_pitch);
+        }
+        if (gyro_yaw != 0) g_stick_fallback.turn(0, gyro_yaw, false);
     } else if (turning && (turn_yaw != 0 || turn_pitch != 0)) {
         const bool direct = g_stick_fallback.direct();
         const bool written = direct && g_engine->apply(turn_pitch, turn_yaw);
@@ -2462,6 +2688,7 @@ void host_configure(Engine& engine) {
     xs.trace = settings::get(L"XInputTrace", 0) != 0;
     xs.export_hooks = engine.managed_input();
     xs.refuse_wgi = engine.wgi_falls_back_to_xinput();
+    xs.xinput_only = engine.reads_xinput_only();
     xs.window_class = engine.window_class();
     xs.controllers_changed = [] { g_engine->controllers_changed(); };
     xinput::install(xs);

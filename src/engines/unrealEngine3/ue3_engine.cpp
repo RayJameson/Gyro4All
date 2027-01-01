@@ -111,6 +111,12 @@ struct Offsets {
     // When CameraCache's FOV isn't set (BioShock Infinite: always 0): Camera.FrameDelayedFOV, the displayed FOV (75, 82.5
     // sprinting, 55 aiming), against Camera.DefaultFOV (75; PlayerController.DefaultFOV reads 50 there).
     uint32_t camera_frame_fov = 0, camera_default_fov = 0;
+    // No Camera object (Borderlands 2: PlayerController.PlayerCamera stays null): the controller's
+    // WillowPlayerController.CachedFOVAngle (58.7 unzoomed, ~37 aiming; FOVAngle doesn't move there), against
+    // PlayerController.DefaultFOV.
+    uint32_t controller_fov = 0;
+    // PlayerController.myHUD, for Gearbox's menu bool (g_hud_movie).
+    uint32_t my_hud = 0;
 } g_off;
 // UBoolProperty's bitmask field (Mass Effect LE +0xD0, Dishonored +0xA4); a WorldInfo bool: offset and mask (0 = not
 // found).
@@ -122,6 +128,9 @@ struct Bool {
 // runs on). bIsMenuLevel: the main menu's world (entrymenu), whose controller has a pawn too. Paused: Dishonored's
 // pause menu (no Pauser there).
 Bool g_players_only, g_menu_level, g_paused;
+// Borderlands GotY Enhanced: WillowHUD.bAnotherMovieOpen is on while a full-screen GFx menu is open (missions, the
+// registration station), which neither pauses nor freezes the world.
+Bool g_hud_movie;
 uintptr_t g_engine = 0;  // the GameEngine object
 
 uintptr_t object_at(int32_t i) {
@@ -170,10 +179,11 @@ bool is_a(uintptr_t object, const char* base_name) {
     return false;
 }
 
-// GObjects by shape: plausible counts, and the first objects hold their own index (x64 at +0x08; x86 at the first
-// field that does, e.g. +0x20 in stock 32-bit UE3).
+// GObjects by shape: plausible counts, and the first objects hold their own index, at the first field that does (x64
+// +0x08 in Mass Effect LE and Dishonored; Gearbox's builds keep stock UE3's fields before it: +0x20 in 32-bit Borderlands
+// 2, so later in their 64-bit builds).
 bool find_objects() {
-    constexpr uintptr_t first_index = P == 8 ? 0x08 : 0x04, last_index = P == 8 ? 0x08 : 0x40;
+    constexpr uintptr_t first_index = P == 8 ? 0x08 : 0x04, last_index = P == 8 ? 0x80 : 0x40;
     for (const mem::Range& r : mem::writable_sections()) {
         for (uintptr_t a = (r.begin + P - 1) & ~(P - 1); a + P + 8 <= r.end; a += P) {
             const uintptr_t data = mem::rdp(a);
@@ -352,10 +362,12 @@ bool find_members() {
                  {"TPOV", "FOV", &g_off.tpov_fov, false},
                  {"PlayerController", "DefaultFOV", &g_off.default_fov, false},
                  {"Camera", "FrameDelayedFOV", &g_off.camera_frame_fov, false},
-                 {"Camera", "DefaultFOV", &g_off.camera_default_fov, false}};
+                 {"Camera", "DefaultFOV", &g_off.camera_default_fov, false},
+                 {"WillowPlayerController", "CachedFOVAngle", &g_off.controller_fov, false},
+                 {"PlayerController", "myHUD", &g_off.my_hud, false}};
     uintptr_t planes[4] = {};  // Core.Object.Matrix.XPlane..WPlane
     std::vector<std::pair<uintptr_t, uint32_t*>> props;
-    uintptr_t players_only = 0, players_only_pending = 0, menu_level = 0, paused = 0, player_controller = 0;
+    uintptr_t players_only = 0, players_only_pending = 0, menu_level = 0, paused = 0, hud_movie = 0, player_controller = 0;
     std::vector<uintptr_t> engines;
     const int32_t n = object_count();
     for (int32_t i = 0; i < n; ++i) {
@@ -379,6 +391,7 @@ bool find_members() {
             else if (name == "bIsMenuLevel") menu_level = o;
             else if (name == "Paused") paused = o;
         }
+        if (owner == "WillowHUD" && cls == "BoolProperty" && name == "bAnotherMovieOpen") hud_movie = o;
     }
     // UProperty's offset field: FMatrix's planes are at 0, 0x10, 0x20, 0x30.
     g_prop_offset = 0;
@@ -446,20 +459,24 @@ bool find_members() {
     for (uintptr_t b : {players_only, players_only_pending, menu_level, paused})
         if (b) world_bools.push_back(b);
     if (!g_bool_mask) find_bool_mask(world_bools);
-    auto read_bool = [](uintptr_t prop, const char* name) {
+    auto read_bool = [](uintptr_t prop, const char* name, bool quiet = false) {
         Bool b;
         int32_t offset = 0;
         uint32_t mask = 0;
         if (prop && g_bool_mask && mem::rd(prop + g_prop_offset, offset) && offset > 0 &&
             mem::rd(prop + g_bool_mask, mask) && mask && !(mask & (mask - 1)))
             b = {uint32_t(offset), mask};
-        else
+        else if (!quiet)
             log("ue3: WorldInfo.%s not found: no pause or menu detection through it", name);
         return b;
     };
     g_players_only = read_bool(players_only, "bPlayersOnly");
     g_menu_level = read_bool(menu_level, "bIsMenuLevel");
     g_paused = read_bool(paused, "Paused");
+    g_hud_movie = g_off.my_hud ? read_bool(hud_movie, "bAnotherMovieOpen", true) : Bool{};
+    if (g_hud_movie.mask)
+        log("ue3: PlayerController.myHUD +0x%x, WillowHUD.bAnotherMovieOpen +0x%x/0x%x: its menus stop the gyro", g_off.my_hud,
+            g_hud_movie.offset, g_hud_movie.mask);
     return g_engine != 0;
 }
 
@@ -490,11 +507,12 @@ public:
 
     void settings_changed() override { load_zoom_reference(); }
 
-    // The unzoomed horizontal FOV for zoom compensation: [Unreal3] ZoomReferenceFOV= wins, else the generic
-    // [Gyro4All] ZoomReferenceFOV= (any engine's fallback); 0 reads PlayerController.DefaultFOV. At start and on save.
+    // The unzoomed horizontal FOV for zoom compensation: the player's own (the settings panel's) [Gyro4All]
+    // ZoomReferenceFOV= wins, else the profile's [Unreal3] one; 0 reads PlayerController.DefaultFOV. At start and on save.
     void load_zoom_reference() {
-        double fov = std::atof(settings::profile_string(L"Unreal3", L"ZoomReferenceFOV", L"0").c_str());
-        if (!fov::is_valid(fov)) fov = fov::reference_setting();
+        double fov = fov::reference_setting();
+        if (fov == 0) fov = std::atof(settings::profile_string(L"Unreal3", L"ZoomReferenceFOV", L"0").c_str());
+        if (!fov::is_valid(fov)) fov = 0;
         if (fov != zoom_reference_fov_)
             log("ue3: zoom reference FOV %.1f degrees ([Unreal3]/[Gyro4All] ZoomReferenceFOV%s)", fov,
                 fov > 0 ? "" : ": 0, PlayerController.DefaultFOV");
@@ -542,6 +560,7 @@ public:
         }
         f.in_game = true;
         f.paused = pauser != 0 || players_only || paused;
+        f.cursor = g_hud_movie.mask && world_bool(mem::rdp(pc + g_off.my_hud), g_hud_movie);
         f.view_id = pawn && !menu_level ? 1 : 0;
         f.target = pawn ? pawn_name_ : "no pawn";
         if (f.view_id) {
@@ -620,12 +639,14 @@ private:
                 g_paused.offset, g_paused.mask, g_players_only.offset, g_players_only.mask, g_menu_level.offset,
                 g_menu_level.mask, mem::module_offset(g_engine).c_str());
             log("ue3: zoom compensation %s: PlayerCamera +0x%x, CameraCache +0x%x, TPOV.FOV +0x%x, DefaultFOV +0x%x; while "
-                "CameraCache.FOV is unset: Camera.FrameDelayedFOV +0x%x against Camera.DefaultFOV +0x%x",
-                g_off.player_camera && ((g_off.camera_cache && g_off.tpov_fov) || g_off.camera_frame_fov)
+                "CameraCache.FOV is unset: Camera.FrameDelayedFOV +0x%x against Camera.DefaultFOV +0x%x; with no Camera: "
+                "WillowPlayerController.CachedFOVAngle +0x%x",
+                (g_off.player_camera && ((g_off.camera_cache && g_off.tpov_fov) || g_off.camera_frame_fov)) ||
+                        (g_off.controller_fov && g_off.default_fov)
                     ? "available"
                     : "not available (no Camera.CameraCache.FOV or FrameDelayedFOV)",
                 g_off.player_camera, g_off.camera_cache, g_off.tpov_fov, g_off.default_fov, g_off.camera_frame_fov,
-                g_off.camera_default_fov);
+                g_off.camera_default_fov, g_off.controller_fov);
         } else if (now - first_try_ > kGiveUpMs) {
             stage_ = Stage::Failed;
             log("ue3: engine not found (GObjects %s, names %s, property offset field %s): %s", g_objects ? "found" : "missing",
@@ -635,13 +656,17 @@ private:
         }
     }
 
-    // The displayed FOV (Camera.CameraCache's TPOV.FOV, else Camera.FrameDelayedFOV) and the unzoomed reference, both
-    // vertical degrees for GyroLib.
+    // The displayed FOV (Camera.CameraCache's TPOV.FOV, else Camera.FrameDelayedFOV; with no Camera object, the
+    // controller's CachedFOVAngle) and the unzoomed reference, both vertical degrees for GyroLib.
     // False: the properties weren't found in this game or the values aren't plausible (bypasses this update).
     bool zoom_fov(uintptr_t pc, double& current_vertical, double& reference_vertical) {
         const uintptr_t camera = g_off.player_camera ? mem::rdp(pc + g_off.player_camera) : 0;
-        if (!camera) return false;
         float current = 0, reference = float(zoom_reference_fov_);
+        if (!camera) {
+            if (!g_off.controller_fov || !mem::rd(pc + g_off.controller_fov, current)) return false;
+            if (!fov::is_valid(reference) && (!g_off.default_fov || !mem::rd(pc + g_off.default_fov, reference))) return false;
+            return to_vertical(current, reference, current_vertical, reference_vertical);
+        }
         // CameraCache's FOV from 5 degrees up: BioShock Infinite leaves 0 or a tiny value there now and then, which
         // against the reference scaled the gyro to almost nothing (the cuts, MODLOG 2026-11-28).
         constexpr float kMinCacheFov = 5;
@@ -654,6 +679,11 @@ private:
                 (!g_off.camera_default_fov || !mem::rd(camera + g_off.camera_default_fov, reference)))
                 return false;
         }
+        return to_vertical(current, reference, current_vertical, reference_vertical);
+    }
+
+    static bool to_vertical(float current, float reference, double& current_vertical, double& reference_vertical) {
+        if (!fov::is_valid(current) || !fov::is_valid(reference)) return false;
         const double aspect = fov::game_window_aspect();
         current_vertical = fov::vertical_from_horizontal(current, aspect);
         reference_vertical = fov::vertical_from_horizontal(reference, aspect);

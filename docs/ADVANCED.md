@@ -61,6 +61,9 @@ This page is for the curious, for adding support for a new game, and for develop
 The gyro stops in menus, in pause, in the main menu, while the mouse cursor is shown, and when the game window loses
 focus.
 
+In Naughty Dog games, the pointer only stops the gyro when it is visible over the game window. If it stays on a
+second monitor after Alt+Tab, the gyro can turn the camera again once the game has focus and you resume play.
+
 ### Automatic calibration
 
 GyroLib calibrates the gyro by itself while you are in menus (its "menus only" mode), also in games whose gamepad menus
@@ -101,7 +104,8 @@ It doesn't change Steam Input's own mouse output (the "Steam Input mouse" row): 
 ### Settings panel (F10)
 
 - **GyroLib's panel** (`F10` by default): sensitivity, activation button or trigger, invert axes, smoothing and more,
-  saved to `gyrolib.ini`. Edits to `gyrolib.ini` are also reloaded live while the game runs.
+  saved to `gyrolib.ini`. Edits to `gyrolib.ini` are also reloaded live while the game runs
+  (this drops an automatically learned calibration: rest the controller for a few seconds afterwards).
   - DX12 games get GyroLib's own DX12 overlay. DX11, DX10 and DX9 games get the same panel, drawn by
     `Gyro4All\gyro4all.dll` (see [The settings panel](#the-settings-panel)).
 - **Gyro4All's own settings window:** a small "Gyro4All settings" button inside GyroLib's panel. Click it, or press
@@ -287,10 +291,12 @@ Missing or invalid values bypass compensation for that update.) Where the FOV co
 
 | Engine | FOV read |
 |---|---|
-| Unreal Engine 4/5 | The displayed `PlayerCameraManager CameraCachePrivate.POV.FOV` (`CameraCache` in older UE4), converted from horizontal to vertical with `POV.AspectRatio`. Orthographic cameras and missing or invalid properties: no compensation. |
+| Unreal Engine 4/5 | The displayed `PlayerCameraManager CameraCachePrivate.POV.FOV` (`CameraCache` in older UE4), or the camera manager's `LockedFOV` while the game sets one (High On Life, Witchfire), converted from horizontal to vertical with `POV.AspectRatio`. Orthographic cameras and missing or invalid properties: no compensation. |
 | Unreal Engine 3 | The displayed `Camera CameraCache.FOV` (the `TPOV` struct's `FOV`, the final POV), converted with the game window's client aspect. Games without the reflected `Camera.CameraCache` / `TPOV.FOV` properties get no compensation (the setting stays in the panel but never engages). |
 | Unity | `Camera.fieldOfView` (vertical), or a `[Unity]` profile's `ZoomReference` for the unzoomed one. |
+| RE Engine | The main camera's vertical FOV; in Resident Evil 4's telescopic scopes, the scope's own camera and its lens's enlargement (measured in one scope). Without `ZoomReferenceFOV=`, the unzoomed reference is the last FOV that stood still on foot without aiming (Resident Evil 4), the same outside gun aiming (Resident Evil 7, Village), the widest one the player's camera has settled at (Requiem), the game's own base FOV (Monster Hunter Wilds), or the one the view stays at the longest (Resident Evil 2 and 3, Pragmata, Onimusha). In game only Resident Evil 4, 7 and Requiem have been tested. |
 | Glacier (HITMAN 3) | The third-person camera controller's FOV (a float it keeps at +0x200), converted from horizontal with the game window's client aspect. Without `ZoomReferenceFOV=`, the unzoomed reference is the widest FOV seen since the controller was found (aiming only narrows the FOV in HITMAN 3). |
+| Naughty Dog (The Last of Us Part I and II, UNCHARTED: Legacy of Thieves Collection) | The active CameraManager displayed FOV and perspective projection scales (UNCHARTED has none: the game window's aspect ratio). The unzoomed reference is the strafe camera's own FOV (with the live global FOV scale in The Last of Us), confirmed in free view and retained across aim. Automatic compensation verified for ordinary aim; scope optics still need testing. |
 | Glacier (007 First Light) | None: its orbit and transition cameras have no known FOV source, so its view declares no zoom support. |
 | Illusion (Mafia II: Definitive Edition) | The player camera state's current FOV (and the cover camera state's in cover), converted from horizontal with the game window's client aspect. Without `ZoomReferenceFOV=`, the unzoomed reference is the last settled FOV of a camera mode that neither aims nor sprints. |
 | Fusion (Mafia: Definitive Edition) | The camera's on-screen FOV, converted from horizontal with the game window's client aspect. Without `ZoomReferenceFOV=`, the unzoomed reference is the last FOV that stood still on foot without aiming. |
@@ -299,15 +305,18 @@ Missing or invalid values bypass compensation for that update.) Where the FOV co
 Other engine modules report the FOV where they found the game's own. Where nothing is reported, [manual
 zoom](#manual-zoom-games-whose-fov-gyro4all-cant-read) describes the game's zoom instead.
 
-**The unzoomed reference** is the engine's own default (`PlayerCameraManager.DefaultFOV`, `PlayerController.DefaultFOV`),
-unless `ZoomReferenceFOV=` says otherwise (horizontal degrees, like the engine reports). The most specific place wins:
+**The unzoomed reference** is found automatically. To set it yourself, use "Unzoomed FOV" in the settings panel
+(`[Gyro4All] ZoomReferenceFOV=`, horizontal degrees, like most games' FOV setting): it wins over everything else. `0` (or no
+value) is automatic, in this order:
 
-1. a view section (`[View.*]`), for Unreal;
-2. `[Unreal3]`, for Unreal Engine 3;
-3. `[Gyro4All] ZoomReferenceFOV=` in the profile or in `Gyro4All.ini` (so one value can serve every game of the folder).
+1. what the game's profile says: `ZoomReferenceFOV=` or `ZoomReference=` in a view section (`[View.*]`, Unreal),
+   `ZoomReferenceFOV=` in `[Unreal3]` or `[Unreal2]`, `ZoomReference=` in `[Unity]`;
+2. in Unreal 4/5 games that set the camera's FOV themselves (`LockedFOV`), the FOV learnt from play: the one the view stays at
+   the longest. It takes a second or two at the start, and about 12 seconds of play without aiming or sprinting after the
+   game's FOV option is changed in a menu;
+3. the engine's own default (`PlayerCameraManager.DefaultFOV`, `PlayerController.DefaultFOV`), or what the table above says.
 
-`0` (or no value) uses the engine's own default. Changes apply when the file is saved (the settings panel saves as you
-edit). Example: Mass Effect 3 LE's shipped profile sets `[Unreal3] ZoomReferenceFOV=100`, because its
+Changes apply when the file is saved (the settings panel saves as you edit). Example: Mass Effect 3 LE's shipped profile sets `[Unreal3] ZoomReferenceFOV=100`, because its
 `PlayerController.DefaultFOV` (85) is not the rendered 100.
 
 **Strength:** `ZoomStrength=<percent>` (default 100, 0..200; `Gyro4All.ini` or the profile, applies on save) sets how
@@ -497,6 +506,13 @@ Besides any `Gyro4All.ini` setting:
 | `Function=` | Turn by calling this reflected function of the object instead of writing memory: its `Rotator` parameter gets the turn, `bTeleport` is set. `Property=` is then only read. For physics bodies, e.g. `Function=K2_AddLocalRotation` (see [Turning through the engine](#turning-through-the-engine-function)). |
 | `ControlYaw=1` | After each gyro turn, `PC.ControlRotation`'s yaw is set to this view's. For cameras turned through another rotation while the character moves along `ControlRotation`. |
 | `OnGyro=` | Values written on each gyro turn, e.g. to cancel auto-recentering: `Name:value` on the view's object, `Root.Sub.Name:value` on another object (same path syntax as `Object=`). Life is Strange: `OnGyro=PC.@TP_Walk_Manual_C.SmoothedAutoManualRatio:1` |
+
+**Zoom compensation** (see "The unzoomed reference" above)
+
+| Key | Meaning |
+|---|---|
+| `ZoomReference=` | The game's own unzoomed horizontal FOV, as an object path (same syntax as `Object=`) and a property: `PC.HipfireFOV`. For profiles of games whose FOV option isn't `PlayerCameraManager.DefaultFOV`: exact from the first frame, where the automatic one has to be learnt. |
+| `ZoomReferenceFOV=` | The same as a fixed number, used while `ZoomReference=` is unset or can't be read. `0` = automatic. |
 
 **Recenter button**
 
@@ -708,7 +724,7 @@ UE3 games need no view sections: the gyro turns the player controller's `Rotatio
 | Key | Meaning |
 |---|---|
 | `MenuLevel` | By default the gyro stays off while the world is a menu level (`WorldInfo.bIsMenuLevel`). Some games keep that flag on during play (Dishonored): `MenuLevel=0` in their profile turns the check off. |
-| `ZoomReferenceFOV` | The unzoomed horizontal FOV for zoom compensation, when it isn't `PlayerController.DefaultFOV` (`0` = read `DefaultFOV`). Can also be set once in `[Gyro4All]`, for any engine. |
+| `ZoomReferenceFOV` | The unzoomed horizontal FOV for zoom compensation, when it isn't `PlayerController.DefaultFOV` (`0` = read `DefaultFOV`). The one in `[Gyro4All]` (the settings panel's) wins over it. |
 
 ```ini
 [Unreal3]
@@ -1167,8 +1183,9 @@ Find the line you see (or the symptom) in the group it belongs to:
 | `gyro: automatic calibration N, during play residual limit R deg/s, time constant T s, manual reference limit M deg/s` | At start: GyroLib's automatic calibration mode (0 off, 1 menus only, 2 any time) and its limits (see [Automatic calibration](#automatic-calibration)). A drift that comes back while playing with a worn controller: raise Active drift limit (see TROUBLESHOOTING). |
 | `gyro: the reopened controller has no calibration (bias 0 0 0): gyrolib.ini loaded again for its saved one (result N)` | The controller was reopened (another USB port, a Bluetooth drop) and GyroLib gave it no bias, so the camera would drift at the sensor's own offset. Gyro4All loads `gyrolib.ini` again for the saved manual calibration. |
 | `gyro: calibration restored after the reopen: bias=(...)` / `calibration still missing after the reopen` (with a notice) | Whether that brought the calibration back. If it didn't, recalibrate with the controller lying still. `kept its calibration`: nothing to do. |
+| `gyro: Steam's launch environment: SteamVirtualGamepadInfo ..., SDL_GAMECONTROLLER_ALLOW_STEAM_VIRTUAL_GAMEPAD ..., SDL_GAMECONTROLLER_IGNORE_DEVICES ...` | What Steam told the game about controllers when it started it (`set` or `not set`). Without the first two, SDL doesn't show Steam's virtual controller. |
 | `gyro: Wine: PROTON_ENABLE_HIDRAW=... \| SDL_GAMECONTROLLER_IGNORE_DEVICES=... \| SteamVirtualGamepadInfo=... \| SDL_GAMECONTROLLER_ALLOW_STEAM_VIRTUAL_GAMEPAD=...` | Under Wine/Proton, the launch environment that decides which controllers reach the game (`unset`, `empty` or the value). |
-| `gyro: Wine: Steam's virtual pad joined with the Steam Deck's own controller (one controller in the panel)` or `... with the Steam Controller itself ...` / `... with the classic Steam Controller itself ...` | Under Wine/Proton, with the real controller reaching the game through `PROTON_ENABLE_HIDRAW` (the Deck's `0x28DE/0x1205`; a Steam Controller's own ID, e.g. `0x28DE/0x1303` over Bluetooth), Gyro4All joins it with Steam's virtual pad for it: one controller, with its gyro and the Steam Input mouse row. |
+| `gyro: Steam's virtual pad joined with the Steam Deck's own controller (one controller in the panel)` or `... with the Steam Controller itself ...` / `... with the classic Steam Controller itself ...` | The real controller and Steam's virtual pad for it (or, under the game's official Steam Input layout, the game's own Steam Input: `the game's Steam Input controller joined with ...`) both reached the game: Gyro4All joins them into one controller, with its gyro and the "Steam Input mouse" row. On Windows it is the Steam Controller (Gyro4All shows the real one to GyroLib for its touch sensors); under Wine/Proton, a controller read through `PROTON_ENABLE_HIDRAW` (the Deck's `0x28DE/0x1205`; a Steam Controller's own ID, e.g. `0x28DE/0x1303` over Bluetooth). |
 | `xinput: Wine: slots 0x... (bit per slot) hidden from the game ...` | Under Wine/Proton with `PROTON_ENABLE_HIDRAW`, the real Valve controller is also a second XInput controller next to Steam's virtual pad; the game is told that slot isn't connected, so it gets each press once, through Steam's layout. |
 | `gyro: Steam Input reader started (the game's steam_api64.dll)` | The game uses Steam: GyroLib also reads the controller's gyro through the game's own Steam Input (it borrows the game's Steam service and changes nothing in it). This is how the gyro works when Steam Input hides the controller and the game reads Steam Input itself (Monster Hunter Wilds). `Steam Input reader: unavailable` is normal while Steam Input has no controller. |
 | `settings: SensorPacing=1 (...): motion played back in sensor time, delay automatic` (or `delay N ms`, `SensorPacing=0`) | [Sensor-time pacing](#sensor-time-pacing)'s settings, at start and when `Gyro4All.ini` or the profile is saved with a change. |
@@ -1197,7 +1214,9 @@ Find the line you see (or the symptom) in the group it belongs to:
 | Line | Meaning |
 |---|---|
 | `stick fallback: the game undid the gyro's camera writes 8 frames in a row: gyro as right-stick input; game's stick: ...` (or `forced on (StickFallbackTest)`) | The game kept putting the camera back after each gyro write (a scripted aim, or a camera rebuilt from other state), so the gyro went to the game as right-stick input (see [Stick fallback](#stick-fallback)). |
+| `stick fallback:   yaw 12.30 pitch 2.10, gyro +0.45 +0.02, 16.7 ms later yaw 12.30 pitch 2.10 (the game's own turn +0.00)` | After that line, for the first 8 starts of a session: each write the game undid (the angles before it, the gyro's turn, and what was there in the next frame). Then how far the camera's yaw moved by itself over them, and the view, target and scene at that moment. |
 | `stick fallback off: <why>` | The fallback ended: the game keeps the writes again, another camera, or no readable view. |
+| `stick fallback:   that camera followed / hardly followed / didn't follow the right stick (correlation N in M frames)` | After a fallback that started on undone writes. Followed: the player can turn that camera, so the gyro could too, through whatever the game rebuilds it from. Didn't follow: a fixed or scripted view, where the gyro may as well be off, or a stick the game doesn't read there. |
 | `stick fallback off: the stick turns nothing: ...` | The game doesn't read the controller through a path Gyro4All can change (Steam Input, its own SDL): no fallback for that camera. |
 | `game's stick: radial dead zone 0.20, curve 1.50, yaw 160 and pitch 110 deg/s at full stick, 2 frames late (default, to learn)` | The model of the game's stick the fallback starts with. `(saved)`: from `StickFallbackLearned=`; `(learnt)`: learnt this session. |
 | `stick fallback: the game's stick, learnt: ... (the model explains N% of the camera's motion)` | The model learnt from the camera (logged again when it changes). `(inverted)` after an axis the game turns the other way. |
@@ -1205,6 +1224,8 @@ Find the line you see (or the symptom) in the group it belongs to:
 | `status: stick fallback: stick (x, y), game's stick: ... (learnt, explains N% / saved for this game, learning / default, learning)` | Follows the status line while the fallback runs. |
 | `stick fallback test: forced on / detection only for a minute` | `StickFallbackTest=1` at work. |
 | `settings: StickFallback=0` | The fallback is off (never starts). With an engine that has no camera hook, `stick fallback: off (StickFallback=0), and the engine has no hook for this game's camera` follows, and the gyro turns nothing. |
+| `panel: while it had the controller, the game's Steam Input action reads held back: N, M of them with input` | The game reads the controller as Steam Input actions (its official layout): N reads got released buttons and centred sticks while the panel was open, M of them would have had input. |
+| `wgipad: the game's Windows.Gaming.Input Gamepad reads: panel shortcut kept from them` (or `RawGameController`) | The game loaded Windows.Gaming.Input and a controller is connected: from now on GyroLib's Start + Back panel shortcut is held back from the game's reads of that class. |
 | `dinputpad: stick fallback on the game's right stick (N-byte state, Z ..., Rz ...)` | The first time the fallback moves the right stick of a DirectInput controller the game reads, with the axis ranges the game set. |
 | `settings: StickCamera=1 (...): yaw ... deg/s, pitch ...` | The [stick camera](#stick-camera)'s settings, at start and each time `Gyro4All.ini` or the profile is saved. |
 | `stick camera: on (the controller shown as XInput)` / `on (the game's own controller reports)` | The right stick turns the camera through Gyro4All; the game reads it centred. |
@@ -1217,7 +1238,7 @@ Find the line you see (or the symptom) in the group it belongs to:
 |---|---|
 | `settings: ZoomStrength=100 ZoomSource=Auto \| manual zoom on: aim LT (Hold), cycle R3, levels 55,30 against 90 horizontal, remember off, 1 reset button(s), ramp 150 ms (...)` | [Zoom compensation](#zoom-compensation)'s settings, at start and when a save changes them. `manual zoom off (needs ZoomAimButton= and ZoomLevelsFOV=)`: no manual zoom. |
 | `zoom: level 2 of 2 (30 degrees)` / `zoom: not aiming` | Manual zoom's level changed (aim button, cycle button, reset button, end of gameplay). |
-| `status: zoom: manual field of view 30.0, unzoomed 90.0 (horizontal degrees), level 2, gyro x0.268 at ZoomStrength 100%, Adapt to Zoom on in view 1` | With the status block: the FOV reported this frame (`the game's` ... `vertical degrees` when the engine reports it), the gyro's scale, and whether *Adapt to Zoom* is on in the active view. No line: nothing reported (no FOV source, or not in a gameplay view). |
+| `status: zoom: manual field of view 30.0, unzoomed 90.0 (horizontal degrees), level 2, gyro x0.268 at ZoomStrength 100%, Adapt to Zoom on in view 1, 0 frames without a reading` | With the status block: the FOV reported this frame (`the game's` ... `vertical degrees` when the engine reports it), the gyro's scale, and whether *Adapt to Zoom* is on in the active view. `N frames without a reading`: frames since the last block in which the engine's FOV couldn't be read and the last one was used (for up to 0.1 s). No line: nothing reported (no FOV source, or not in a gameplay view). |
 
 ### Log: settings panel and Steam Input mouse
 
@@ -1289,10 +1310,29 @@ starts, Gyro4All reads `WriteWatch` again every 500 ms. Set it to what to watch:
   `GetDeviceState` (`r:di+8`: the right stick's X of a PlayStation controller), `xi` its last `XInputGetState` state
   (`r:xi+c`: the right stick's X), `ri` its last Raw Input buffer (`r:ri+24`: the mouse's X movement).
 - Engine modules add names of their own that follow the object when the game replaces it (Frostbite: `cam`, the active
-  camera's rotation interface; `writewatch: cam+2C4 moved to 0x...`).
+  camera's rotation interface; `writewatch: cam+2C4 moved to 0x...`; Red Dead Redemption 2: `cam`, the active camera).
+- **`WriteWatch=on` alone** lets an engine module start a watch when something happens: Red Dead Redemption 2 watches the
+  camera's direction for 3 seconds when the game undoes the gyro's writes (up to 4 times a session).
 
 No debugger is attached, so it also works on games with anti-debugging (Denuvo). The game slows down while it is armed,
 and the watch disarms itself after 100,000 hits (`too many hits`).
+
+### Log: Red Dead Redemption 2
+
+What the game does when it undoes the gyro's camera writes, for the first 8 times in a session (`rage: undone writes: ...`).
+Offsets are for the one game build the module knows.
+
+| Line | Meaning |
+|---|---|
+| `rage: camera class third person (RDR2.exe+0x339a6c0), first time this session` | The game's cameras by class (vtable). `unknown`: one the module has no name for. |
+| `rage: undone writes: camera <class> ..., turned through its stored front / frame; blended from <class>` | The camera whose writes were undone. The line after it lists the last camera switches. |
+| `yaw before > written > N ms later: front ..., frame ..., rendered ...` | One line per undone write: the yaw in the direction the camera stores, in its frame, and in the rendered picture. |
+| `now: director request ...` / `while kept: ...` | What else the camera's update reads (a script's requests, added angles, pitch limits), now and while writes lasted. |
+| `requests to the director now: heading in N ... of M polls` | How often a script's request to turn the camera was pending, checked every millisecond. |
+| `camera fields, kept->undone: +0x8a8 0x0->0x101` (or `director fields`) | Fields with one value in every copy taken while writes lasted and another in every copy taken now: candidates for a condition that turns the gyro off. Numbers and flags first, then pointers, then floats. |
+| `camera fields that hold the view: +0x7b0 (direction)` (or `director fields`) | Fields that keep the view's direction or heading: candidates for what to write. `+0x30` and `+0x7b0` are the known ones. |
+| `over after N s: ...`, `camera fields back to their kept value: ...` | The end, and which of those fields went back once writes lasted again: the best candidates. |
+| `rage: the camera keeps the gyro's writes but the picture doesn't follow: ...` | The stick fallback can't see this case: the stored direction turns with the gyro, the rendered view doesn't. |
 
 ### Log: Godot
 
@@ -1332,6 +1372,7 @@ and the watch disarms itself after 100,000 hits (`too many hits`).
 
 | Line | Meaning |
 |---|---|
+| `decima: aiming test DeathStranding.exe+0x... (...): view Aiming`, `decima: aiming on: view Aiming (weapon type 5, other id 0x1fffff = none, flags 0x10)` | Death Stranding Director's Cut: the player's aiming bit, the one the game's own `DsIsPlayerAimingWeapon` tests, switches the view to *Aiming*. With its Activation Mode Always on and the default view's Off, the gyro works only while aiming. `aiming test not found` instead: a build whose code doesn't match; there is no *Aiming* view and the default one works as usual. |
 | `genome: layout from code (ELEX code shape): camera struct +0x1C0 (pitch +0x3A0, ...), ..., camera update slot 37` | Start-up: the offsets the module uses, read from the game's own code rather than fixed, so another build of the same code works too. The code shape names the game whose compiled code matched (ELEX, ELEX 2 or Risen 3). `; not found: <what>` names what this build's code didn't give, and what is off because of it (no pause detection, ...). Risen 3: `genome: the exe's code is encrypted until it starts (Steam DRM): read on the first frame` comes first, and the layout line once the game runs. |
 | `genome: no camera hook for this build (its code doesn't match the known shapes, ...): the gyro goes to the game as right stick` | A build whose code the module doesn't know (a game patch, another store's build): the layout line says what is missing. The gyro still works, sent to the game as right-stick input (less exact; still off in menus where the UI state stack or the game mode is known), as in the other modules without a camera hook. `tools/genome/shapes.py` shows which code shapes stopped matching. |
 | `genome: turn function ELEX.exe+0x... hooked`, `genome: angle function ...: spurious turns (heading to itself) dropped` | Start-up: the gyro's yaw turns the player's heading right after the game's own turn of it, and a rounding artifact of the game that made the camera creep right while the gyro was on is removed. `not found` instead: the yaw is written to the heading directly (the camera may lag and creep right). |
@@ -1352,6 +1393,7 @@ and the watch disarms itself after 100,000 hits (`too many hits`).
 | `glacier: gyro press for N ms ...` | One gyro activation: degrees asked against degrees the view moved, how long after the first 0.5 degrees the view responded, and each camera it went through (`orbit`, `no state`, `old state`). The first 20, then only those with 250 ms or more before the view responded (up to 300). |
 | `glacier: transition camera <camera> ...` | One stretch of gyro frames on a camera that blends others (L2's zoom): `on an old orbit state` when it took over an entity with an earlier camera's state, how many frames turned the cameras, whether the view followed, and the orbit update's list. The first 12, then those with something to report (up to 300). |
 | `glacier: camera <camera> has an orbit state the orbit update doesn't use` | Once per entity: the active camera looks like an orbit camera but the game doesn't update it, so the gyro turns the list's cameras too. |
+| `glacier: the game set camera <camera>'s angles itself for N ms ...` | The game was setting the camera's angles every frame (007 First Light: a change of framing on a ledge); the gyro's turn was written again after each. Only from 250 ms on, up to 100 lines. |
 | `glacier: orbit update's list, new set: ...` | Each set of orbit cameras the game updates, the first time it appears. |
 
 ### Log: id Tech
