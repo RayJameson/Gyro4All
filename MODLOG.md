@@ -26,7 +26,11 @@ or gyro to stick.
   31.4, gyro x0.583. Panel (D3D11) drawn.
 - Steam Input mouse, Convert movement: works, started from Steam. About 2750 mouse motions converted in 10 s. The core drops `WM_INPUT` messages only in its
   `PeekMessage` hooks, so this game still gets them, emptied; no harm seen.
-- Not checked: Windows, vehicles, binoculars and mounted weapons by name. Other functions read the look too, and the hook doesn't cover them: `exe+0x1221920`
+- **Vehicle view** (id 2; default: hold R1, the binoculars, in vehicles too). With the gyro on L2 on foot, it also came on in a car, where L2 is the brake; L1
+  fires a tank's cannon. What the player rides: `playerVehicleGameObjectId`, uint16 at `[exe+0x2C16920]+0x110`, its type in the upper 7 bits. Read in
+  the running game: a car `0x6404`, a tank `0x6400`. Names by type at `exe+0x2A7C690`: 50 `VEHICLE` (the view's only type), 44 `WALKERGEAR2` (D-Walker)
+  and 13 `HORSE2` keep the on-foot view (D-Walker aims as on foot). Not tested in game yet.
+- Not checked: Windows, and mounted weapons by name. Other functions read the look too, and the hook doesn't cover them: `exe+0x1221920`
   (limited arc, probably mounted weapons), `exe+0x1273160`, `exe+0x126C570`, `exe+0x126F0F0`.
 - Offline only: nothing in the module turns the gyro off in FOB missions, which run in this same exe.
 

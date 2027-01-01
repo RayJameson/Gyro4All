@@ -611,6 +611,15 @@
     "ru": "За рулём гироскоп отключён; у стрельбы из транспорта свой вид \"Drive-by\" (удерживайте L1).",
     "zh-CN": "驾驶时陀螺仪关闭；车上射击有单独的“Drive-by”视图（按住 L1）。"
   },
+  "Cars and tanks have their own Vehicle view (hold R1).": {
+    "fr": "Les voitures et les chars ont leur propre vue \"Vehicle\" (maintenez R1).",
+    "de": "Autos und Panzer haben eine eigene Ansicht \"Vehicle\" (R1 halten).",
+    "es": "Los coches y los tanques tienen su propia vista \"Vehicle\" (mantén R1).",
+    "it": "Auto e carri armati hanno una vista propria \"Vehicle\" (tieni premuto R1).",
+    "pt": "Carros e tanques têm uma visão própria \"Vehicle\" (segure R1).",
+    "ru": "У машин и танков свой вид \"Vehicle\" (удерживайте R1).",
+    "zh-CN": "汽车和坦克有单独的“Vehicle”视图（按住 R1）。"
+  },
   "Story Mode only, with BattlEye disabled (tested on the Steam and Epic versions)": {
     "fr": "Mode histoire uniquement, avec BattlEye désactivé (testé sur les versions Steam et Epic)",
     "de": "Nur Story-Modus, mit ausgeschaltetem BattlEye (getestet mit der Steam- und der Epic-Version)",
