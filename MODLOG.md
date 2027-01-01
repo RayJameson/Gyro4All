@@ -3,6 +3,33 @@
 Goal: Controller gyro turns the real game camera in any single-player game (or multiplayer without anti cheat), without mouse emulation 
 or gyro to stick.
 
+## 2027-01-01: Metal Gear Solid V: The Phantom Pain (Steam, EN 1.0.15.4): new x64 module `tpp`
+
+- Fox Engine, x64, Direct3D 11. Offsets from the exe base, read from the disassembly; starting points from PhantomRing, tpp-mod and MGS5VR
+  (`docs/CREDITS.md`).
+- **The look function: `exe+0x11115A0`, `void look(camera, float x, float y, float dt, pad)`**, for the mouse and the stick alike. The way to it, every
+  frame: `exe+0x9C1F00` (player update), `exe+0x9CCB60` (mouse update), `exe+0x1206A00` (pad update), `exe+0x1123390` (the camera's vtable `+0x90`).
+  It adds the look to the camera's angles, wraps them, then limits them (pitch `exe+0x1025510`, yaw `exe+0x9BD6C0`).
+- Player camera (vtable `exe+0x23B8218`): pitch `+0x290` (down positive) and yaw `+0x294` (left positive), float radians; `+0x224` bit 5, the player turned
+  it; `+0x814` bits 0 and 1, look X / Y masked; `+0x380`, the render camera, its focal length at `+0x0C` (21 normally, 36 mm wide frame).
+- **Module `tpp`** (`src/engines/tpp/`): hooks that function (one code pattern) and adds the gyro's turn to both angles before the original runs. So the
+  turn is 1:1, the game's limits apply to it, and the gamepad stays the active device: the button prompts don't change.
+- Gate: no view when the function hasn't run for 250 ms (cutscenes, loading) or while the look is masked (menus). A turn the camera didn't take is dropped.
+- The game takes its messages with `GetMessageW`, so the core's `PeekMessageW` frame hook never fires: the module runs the gyro frame on its own thread,
+  every 2 ms (`Engine::frame_source`).
+- Dead ends:
+  - The render camera's quaternion (`+0xF0`, written at `exe+0x44E960`) is an output: turning it turns the picture, not the orbit.
+  - The quaternions around `exe+0x111CBA0` and `exe+0x101C3F0` belong to the camera animation player: only the menu's camera moved.
+  - Adding to the game's mouse input: it ignores the mouse's look while the gamepad is the active device (pad object `+0x488`, bit `0x40`).
+  - Hardware breakpoints crash the game.
+- In game (Linux, Proton Experimental, Steam Controller `28DE:1304`): the gyro turns the camera in play. Zoom compensation in the log: vertical FOV 51.5 to
+  31.4, gyro x0.583. Panel (D3D11) drawn.
+- Steam Input mouse, Convert movement: works, started from Steam. About 2750 mouse motions converted in 10 s. The core drops `WM_INPUT` messages only in its
+  `PeekMessage` hooks, so this game still gets them, emptied; no harm seen.
+- Not checked: Windows, vehicles, binoculars and mounted weapons by name. Other functions read the look too, and the hook doesn't cover them: `exe+0x1221920`
+  (limited arc, probably mounted weapons), `exe+0x1273160`, `exe+0x126C570`, `exe+0x126F0F0`.
+- Offline only: nothing in the module turns the gyro off in FOB missions, which run in this same exe.
+
 ## 2026-12-31: Naughty Dog: gyro stopped after Alt+Tab with the pointer on another monitor
 
 - Part I, nightly 652f967 (1.19.0), Steam Controller with wireless receiver, Steam Input on. After returning to the
