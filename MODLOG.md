@@ -29,9 +29,17 @@ or gyro to stick.
 - **Vehicle view** (id 2; default: hold R1, the binoculars, in vehicles too). With the gyro on L2 on foot, it also came on in a car, where L2 is the brake; L1
   fires a tank's cannon. What the player rides: `playerVehicleGameObjectId`, uint16 at `[exe+0x2C16920]+0x110`, its type in the upper 7 bits. Read in
   the running game: a car `0x6404`, a tank `0x6400`. Names by type at `exe+0x2A7C690`: 50 `VEHICLE` (the view's only type), 44 `WALKERGEAR2` (D-Walker)
-  and 13 `HORSE2` keep the on-foot view (D-Walker aims as on foot). Not tested in game yet.
-- Not checked: Windows, and mounted weapons by name. Other functions read the look too, and the hook doesn't cover them: `exe+0x1221920`
-  (limited arc, probably mounted weapons), `exe+0x1273160`, `exe+0x126C570`, `exe+0x126F0F0`.
+  and 13 `HORSE2` keep the on-foot view (D-Walker aims as on foot). In game: works in a car, a tank and on D-Walker, the binoculars
+  included; the log shows the view change on getting in and out.
+- **Mounted gun** (the helicopter's): no gyro, as the look function doesn't run there. The gun's state function does: `exe+0x1221920`,
+  `void (object, uint32 player, uint32 event, data)`, event 0 being the frame's update. It isn't in a vtable: `exe+0x121E180` returns the state functions by
+  number, and the current one is the first field of the player's slot (slots at object `+0x78`, `0x1D0` bytes each).
+  - In the slot: byte `+0x13` is 2 while aiming; pitch `+0x180` (down positive), yaw `+0x184` (left positive), float radians. The stick's speed is smoothed
+    (`+0x164`, `+0x168`) and added to them, then they are limited (55 and 80 degrees in the code). The camera's own angles stay at 0.
+  - Read in the running game at the gun: this state is the current one, and pitch 9.4 has the camera 10.2 degrees down.
+  - Hooked like the look function, with the on-foot view: L2 does nothing at the gun, R1 changes between third and first person. Not tested in game yet.
+- Not checked: Windows, and other mounted weapons. `exe+0x1273160`, `exe+0x126C570` and `exe+0x126F0F0` read the look too (states of another such object,
+  `exe+0x12690A0`) and aren't hooked.
 - Offline only: nothing in the module turns the gyro off in FOB missions, which run in this same exe.
 
 ## 2026-12-31: Naughty Dog: gyro stopped after Alt+Tab with the pointer on another monitor
