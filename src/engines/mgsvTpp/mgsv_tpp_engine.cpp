@@ -8,6 +8,7 @@
 // stick alike: void look(camera, x, y, dt, pad). The gyro's turn is added to those two angles right before it runs, so
 // it is 1:1 (no stick curve, no smoothing), the game's own pitch and yaw limits apply to it, and the game still sees
 // the gamepad as the active device (its button prompts stay).
+// In a car or tank the gyro has a view of its own: L2, a usual aim button for the gyro on foot, is the brake there.
 // The game doesn't call it while something else has the camera (cutscenes, loading, scripted turns), and flags the look
 // axes as masked while a menu has the stick: that is the gyro's gate.
 //
@@ -39,6 +40,9 @@ namespace {
 
 constexpr const char* kLookPattern =
     "48 8B C4 F3 0F 11 58 20 53 48 81 EC C0 00 00 00 0F 29 70 E8 0F 29 78 D8 44 0F 29 50 A8 8B 81 14 08 00 00 48 8B D9";
+// Loads the pointer to the script variables (Lua's `vars`), then adds playerVehicleGameObjectId's offset.
+constexpr const char* kVehicleIdPattern = "4C 8B 05 ?? ?? ?? ?? 49 81 C0 10 01 00 00 8B 15";
+constexpr uintptr_t kVehicleIdOff = 0x110;  // uint16, what the player rides
 // The player camera.
 constexpr uintptr_t kFlagsOff = 0x224;      // bit 5: the player turned the camera (set by the game for any look input)
 constexpr uintptr_t kPitchOff = 0x290;      // float, radians, down positive
@@ -49,6 +53,13 @@ constexpr uintptr_t kFocalOff = 0x0C;       // in the render camera: focal lengt
 constexpr double kFrameHalf = 18.0;
 constexpr double kDefaultFocal = 21.0;      // the game's own reference: it scales look input by 21 / focal length
 constexpr ULONGLONG kLookTimeoutMs = 250;   // no look update for this long: the player doesn't have the camera
+
+constexpr uint32_t kVehicleView = 2;        // GyroLib settings context
+
+// A game object id is its type << 9 | its index. 50: GAME_OBJECT_TYPE_VEHICLE, the cars and tanks.
+constexpr bool is_vehicle(uint16_t id) { return id >> 9 == 50; }
+static_assert(is_vehicle(0x6400) && is_vehicle(0x6404));  // a tank and a car, read in game
+static_assert(!is_vehicle(0x5800) && !is_vehicle(0x1A00) && !is_vehicle(0xFFFF));  // D-Walker, D-Horse, on foot
 
 using LookFn = void(__fastcall*)(uintptr_t camera, float x, float y, float dt, void* pad);
 LookFn g_original_look = nullptr;
@@ -121,10 +132,20 @@ public:
         } else {
             log("mgsv_tpp: camera look update hooked at %s", mem::module_offset(hits[0]).c_str());
         }
+        bytes.clear();
+        mask.clear();
+        mem::parse_pattern(kVehicleIdPattern, bytes, mask);
+        const auto vars = mem::find_pattern(sections, bytes.data(), mask.data(), bytes.size());
+        int32_t rel = 0;
+        if (vars.size() == 1 && mem::rd(vars[0] + 3, rel)) vars_ptr_ = vars[0] + 7 + rel;
+        log("mgsv_tpp: vehicle id %s", vars_ptr_ ? "found" : "not found (another build?): the on-foot view in vehicles too");
     }
     void settings_changed() override { zoom_reference_ = fov::reference_setting(); }
 
-    std::vector<ViewInfo> views() const override { return {{1, "Default", 0, true}}; }
+    std::vector<ViewInfo> views() const override {
+        // Hold R1, the binoculars.
+        return {{1, "Default", 0, true}, {kVehicleView, "Vehicle", 0, true, {{"gyro.activation", 3}, {"activation.button", 11}}}};
+    }
 
     bool frame_source(FrameFn frame) override {
         g_frame = frame;
@@ -139,8 +160,9 @@ public:
     EngineFrame read_frame() override {
         EngineFrame f;
         f.in_game = player_has_camera();
-        f.view_id = f.in_game ? 1 : 0;
-        f.target = "player camera";
+        const bool vehicle = in_vehicle();
+        f.view_id = !f.in_game ? 0 : vehicle ? kVehicleView : 1;
+        f.target = vehicle ? "player camera, in a vehicle" : "player camera";
         // A turn the camera never took must not jump in when the player gets it back.
         if (!f.in_game) g_pending_pitch = g_pending_yaw = 0;
         f.zoom_fov = zoom_fov();
@@ -156,11 +178,17 @@ public:
     }
 
     std::string status_scene() const override {
-        return std::format("view={} pitch={:.1f} yaw={:.1f} focal={:.1f}", player_has_camera() ? "player camera" : "none",
+        return std::format("view={} pitch={:.1f} yaw={:.1f} focal={:.1f}", !player_has_camera() ? "none" : in_vehicle() ? "vehicle" : "player camera",
                            g_pitch.load() * 180 / std::numbers::pi, g_yaw.load() * 180 / std::numbers::pi, g_focal.load());
     }
 
 private:
+    bool in_vehicle() const {
+        uint16_t id = 0;
+        const uintptr_t vars = vars_ptr_ ? mem::rdp(vars_ptr_) : 0;
+        return vars && mem::rd(vars + kVehicleIdOff, id) && is_vehicle(id);
+    }
+
     std::optional<ZoomFov> zoom_fov() const {
         const double focal = g_focal.load();
         const double aspect = fov::game_window_aspect();
@@ -173,6 +201,7 @@ private:
         return z;
     }
 
+    uintptr_t vars_ptr_ = 0;     // where the pointer to the script variables is, 0: not found
     double zoom_reference_ = 0;  // ZoomReferenceFOV= (horizontal degrees), 0: the default (focal 21)
 };
 
