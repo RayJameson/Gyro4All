@@ -136,7 +136,7 @@ Key rules:
 - `src/engines/mgs4/`: Metal Gear Solid 4 (Master Collection), Konami's own engine (object library `gyro_mgs4`): the two
   aiming cameras' functions hooked through their RTTI vtables (`PL_PLG_CAM_TPS` slot 11, `PL_SUBCAM_NORMAL` slot 4),
   the gyro added to their angles. SteamStub exe: hooked on the first gyro frame.
-- `src/engines/tpp/`: Fox Engine, x64 (object library `gyro_tpp`): Metal Gear Solid V: The Phantom Pain. The player camera's look function
+- `src/engines/mgsvTpp/`: Fox Engine, x64 (object library `gyro_mgsv_tpp`): Metal Gear Solid V: The Phantom Pain. The player camera's look function
   hooked, and the mounted guns' state functions (found by code patterns), the gyro added to their pitch and yaw before the game adds the look; cars and
   tanks have a view of their own. The gyro frame runs on a thread of its own.
 - `src/engines/chrome/`: Chrome Engine, 32-bit (object library `gyro_chrome`, x86 build only): Call of Juarez: Gunslinger.

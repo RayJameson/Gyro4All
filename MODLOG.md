@@ -3,7 +3,7 @@
 Goal: Controller gyro turns the real game camera in any single-player game (or multiplayer without anti cheat), without mouse emulation 
 or gyro to stick.
 
-## 2027-01-01: Metal Gear Solid V: The Phantom Pain (Steam, EN 1.0.15.4): new x64 module `tpp`
+## 2027-01-01: Metal Gear Solid V: The Phantom Pain (Steam, EN 1.0.15.4): new x64 module `mgsvTpp`
 
 - Fox Engine, x64, Direct3D 11. Offsets from the exe base, read from the disassembly; starting points from PhantomRing, tpp-mod and MGS5VR
   (`docs/CREDITS.md`).
@@ -12,7 +12,7 @@ or gyro to stick.
   It adds the look to the camera's angles, wraps them, then limits them (pitch `exe+0x1025510`, yaw `exe+0x9BD6C0`).
 - Player camera (vtable `exe+0x23B8218`): pitch `+0x290` (down positive) and yaw `+0x294` (left positive), float radians; `+0x224` bit 5, the player turned
   it; `+0x814` bits 0 and 1, look X / Y masked; `+0x380`, the render camera, its focal length at `+0x0C` (21 normally, 36 mm wide frame).
-- **Module `tpp`** (`src/engines/tpp/`): hooks that function (one code pattern) and adds the gyro's turn to both angles before the original runs. So the
+- **Module `mgsvTpp`** (`src/engines/mgsvTpp/`): hooks that function (one code pattern) and adds the gyro's turn to both angles before the original runs. So the
   turn is 1:1, the game's limits apply to it, and the gamepad stays the active device: the button prompts don't change.
 - Gate: no view when the function hasn't run for 250 ms (cutscenes, loading) or while the look is masked (menus). A turn the camera didn't take is dropped.
 - The game takes its messages with `GetMessageW`, so the core's `PeekMessageW` frame hook never fires: the module runs the gyro frame on its own thread,

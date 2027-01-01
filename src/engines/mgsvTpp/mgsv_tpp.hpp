@@ -3,10 +3,10 @@
 // Additional permissions under GNU GPL version 3 section 7: see COPYING.md
 
 #pragma once
-// Metal Gear Solid V: The Phantom Pain (Fox Engine) module (engines/tpp/), for src/engine_registry.cpp.
+// Metal Gear Solid V: The Phantom Pain (Fox Engine) module (engines/mgsvTpp/), for src/engine_registry.cpp.
 namespace gyro4all {
 class Engine;
-namespace tpp {
+namespace mgsvTpp {
 Engine& engine();
-}  // namespace tpp
+}  // namespace mgsvTpp
 }  // namespace gyro4all

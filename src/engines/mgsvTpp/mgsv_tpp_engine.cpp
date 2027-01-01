@@ -17,7 +17,7 @@
 // MGSV pumps messages with GetMessageW, so the core's PeekMessageW frame hook never fires: this module runs the gyro
 // frame on a thread of its own (GyroLib needs one thread for its lifetime).
 // Offline single-player only: never use in MGO / FOB (online).
-#include "tpp.hpp"
+#include "mgsv_tpp.hpp"
 
 #include "engine.hpp"
 #include "fov.hpp"
@@ -38,7 +38,7 @@
 #include <string>
 #include <vector>
 
-namespace gyro4all::tpp {
+namespace gyro4all::mgsvTpp {
 
 namespace {
 
@@ -104,7 +104,7 @@ bool add_turn(uintptr_t camera, uintptr_t pitch_at, uintptr_t yaw_at, bool gun) 
     float pitch = 0, yaw = 0;
     if (!mem::rd(pitch_at, pitch) || !mem::rd(yaw_at, yaw)) return false;
     if (g_last_look.exchange(GetTickCount64()) == 0)
-        log("tpp: player camera %p on thread %lu", reinterpret_cast<void*>(camera), GetCurrentThreadId());
+        log("mgsv_tpp: player camera %p on thread %lu", reinterpret_cast<void*>(camera), GetCurrentThreadId());
     g_on_gun = gun;
     const float turn_pitch = g_pending_pitch.exchange(0), turn_yaw = g_pending_yaw.exchange(0);
     if (turn_pitch == 0 && turn_yaw == 0) return false;
@@ -171,7 +171,7 @@ bool player_has_camera() {
 // The one thread that runs the gyro frame (Engine::frame_source).
 DWORD WINAPI frame_thread(void*) {
     HANDLE timer = CreateWaitableTimerExW(nullptr, nullptr, CREATE_WAITABLE_TIMER_HIGH_RESOLUTION, TIMER_ALL_ACCESS);
-    log("tpp: gyro frame thread %lu (%s timer)", GetCurrentThreadId(), timer ? "high-resolution" : "Sleep");
+    log("mgsv_tpp: gyro frame thread %lu (%s timer)", GetCurrentThreadId(), timer ? "high-resolution" : "Sleep");
     LARGE_INTEGER due{};
     due.QuadPart = -20000;  // 2 ms, in 100 ns units
     for (;;) {
@@ -197,13 +197,13 @@ struct Hook {
 void hook(const char* what, const char* pattern, std::initializer_list<Hook> wanted) {
     const auto hits = find(pattern);
     if (hits.size() != wanted.size()) {
-        log("tpp: %s: %zu matches, not %zu (another build?): no gyro there", what, hits.size(), wanted.size());
+        log("mgsv_tpp: %s: %zu matches, not %zu (another build?): no gyro there", what, hits.size(), wanted.size());
         return;
     }
     auto at = hits.begin();
     for (const Hook& h : wanted) {
         const bool ok = hooks::hook_function(reinterpret_cast<void*>(*at), h.hooked, h.original);
-        log("tpp: %s %s at %s", what, ok ? "hooked" : "hook failed, no gyro there,", mem::module_offset(*at++).c_str());
+        log("mgsv_tpp: %s %s at %s", what, ok ? "hooked" : "hook failed, no gyro there,", mem::module_offset(*at++).c_str());
     }
 }
 
@@ -214,9 +214,9 @@ Hook gun_hook() {
 
 double horizontal_fov(double focal) { return 2 * std::atan(kFrameHalf / focal) * 180 / std::numbers::pi; }
 
-class TppEngine final : public Engine {
+class MgsvTppEngine final : public Engine {
 public:
-    const char* name() const override { return "Tpp"; }
+    const char* name() const override { return "MgsvTpp"; }
 
     bool detect(const std::wstring& exe_path) const override {
         const size_t slash = exe_path.find_last_of(L"\\/");
@@ -232,7 +232,7 @@ public:
         const auto vars = find(kVehicleIdPattern);
         int32_t rel = 0;
         if (vars.size() == 1 && mem::rd(vars[0] + 3, rel)) vars_ptr_ = vars[0] + 7 + rel;
-        log("tpp: vehicle id %s", vars_ptr_ ? "found" : "not found (another build?): the on-foot view in vehicles too");
+        log("mgsv_tpp: vehicle id %s", vars_ptr_ ? "found" : "not found (another build?): the on-foot view in vehicles too");
     }
     void settings_changed() override { zoom_reference_ = fov::reference_setting(); }
 
@@ -247,7 +247,7 @@ public:
             CloseHandle(thread);
             return true;
         }
-        log("tpp: can't start the gyro frame thread (error %lu); no gyro frame", GetLastError());
+        log("mgsv_tpp: can't start the gyro frame thread (error %lu); no gyro frame", GetLastError());
         return false;
     }
 
@@ -302,8 +302,8 @@ private:
 }  // namespace
 
 Engine& engine() {
-    static TppEngine e;
+    static MgsvTppEngine e;
     return e;
 }
 
-}  // namespace gyro4all::tpp
+}  // namespace gyro4all::mgsvTpp
