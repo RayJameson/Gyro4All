@@ -14,6 +14,10 @@
 // helicopter's: +0x1221920, the stationary ones': +0x126C570 and +0x126F0F0): the same is done there.
 // In a car or tank the gyro has a view of its own: L2, a usual aim button for the gyro on foot, is the brake there.
 //
+// Ground Zeroes (MgsGroundZeroes.exe, found on 1.0.0.5) has an older camera: three of them (walking, aiming, first person),
+// with the look added to their pitch and yaw in one shared function (+0x63CA20). Its exe is encrypted on disk, so it is
+// hooked late, and that function also runs in menus, so the gate reads the iDroid's and the pause menu's state.
+//
 // MGSV pumps messages with GetMessageW, so the core's PeekMessageW frame hook never fires: this module runs the gyro
 // frame on a thread of its own (GyroLib needs one thread for its lifetime).
 // Offline single-player only: never use in MGO / FOB (online).
@@ -71,6 +75,20 @@ struct GunLayout {
 };
 constexpr GunLayout kStationaryGun{0x480, 0x46C, 1, 1, 0x294, 0x290, true};
 constexpr GunLayout kGuns[] = {{0x1D0, 0x13, 0xFF, 2, 0x180, 0x184, false}, kStationaryGun, kStationaryGun};
+// Ground Zeroes.
+constexpr const char* kGzLookPattern =
+    "48 8B C4 56 57 41 54 41 56 41 57 48 81 EC 40 01 00 00 48 C7 44 24 40 FE FF FF FF 48 89 58 18 48 89 68 20 0F 29 70 C8";
+// Both start with the distance to a pointer at +3: the menus' systems, each known by its size at its creation.
+constexpr const char* kGzTerminalPattern = "48 8B 05 ?? ?? ?? ?? 48 85 C0 75 ?? E8 ?? ?? ?? ?? 44 8B 40 24 BA 10 00 00 00 B9 70 09 00 00";
+constexpr const char* kGzPausePattern = "48 39 3D ?? ?? ?? ?? 0F 85 ?? ?? ?? ?? E8 ?? ?? ?? ?? 44 8B 40 24 8D 57 10 B9 60 05 00 00";
+constexpr uintptr_t kGzPitchOff = 0x6D0;    // float, radians, down positive
+constexpr uintptr_t kGzYawOff = 0x6D4;      // float, radians, left positive
+constexpr uintptr_t kGzFlagsOff = 0x790;    // bit 20: the camera doesn't take the look
+constexpr uintptr_t kGzLensOff = 0xC0;      // the camera's parameters
+constexpr uintptr_t kGzFocalOff = 0x34;     // in them: focal length
+// The player's components for riding, as the game's own IsRidingVehicle and IsRidingStryker check them.
+constexpr uint32_t kGzRideVehicle = 0x63, kGzRideStryker = 0x64;
+
 constexpr double kFrameHalf = 18.0;
 constexpr double kDefaultFocal = 21.0;      // the game's own reference: it scales look input by 21 / focal length
 constexpr ULONGLONG kLookTimeoutMs = 250;   // no look update for this long: the player doesn't have the camera
@@ -114,12 +132,12 @@ bool add_turn(uintptr_t camera, uintptr_t pitch_at, uintptr_t yaw_at, bool gun) 
 }
 
 // Right after it: what the log and the zoom compensation read.
-void after_look(uintptr_t camera, uintptr_t pitch_at, uintptr_t yaw_at) {
+void after_look(uintptr_t camera, uintptr_t pitch_at, uintptr_t yaw_at, uintptr_t lens_off = kLensOff, uintptr_t focal_off = kFocalOff) {
     float value = 0;
     if (mem::rd(pitch_at, value)) g_pitch = value;
     if (mem::rd(yaw_at, value)) g_yaw = value;
-    const uintptr_t lens = mem::rdp(camera + kLensOff);
-    if (lens && mem::rd(lens + kFocalOff, value)) g_focal = value;
+    const uintptr_t lens = mem::rdp(camera + lens_off);
+    if (lens && mem::rd(lens + focal_off, value)) g_focal = value;
 }
 
 void __fastcall hooked_look(uintptr_t camera, float x, float y, float dt, void* pad) {
@@ -163,6 +181,37 @@ void __fastcall hooked_gun(uintptr_t self, uint32_t player, uint32_t event, void
     after_look(camera, pitch, yaw);
 }
 
+using GzLookFn = void(__fastcall*)(uintptr_t camera, uintptr_t player);
+GzLookFn g_original_gz_look = nullptr;
+std::atomic<bool> g_gz_riding{false};
+uintptr_t g_gz_terminal = 0, g_gz_pause = 0;  // where the pointers to the menus' systems are, 0: not found
+
+bool gz_menu_open() {
+    const uintptr_t ui = g_gz_terminal ? mem::rdp(g_gz_terminal) : 0, terminal = ui ? mem::rdp(ui + 0x7B0) : 0;
+    const uintptr_t system = g_gz_pause ? mem::rdp(g_gz_pause) : 0, pause = system ? mem::rdp(system + 0x3E8) : 0;
+    uint8_t open = 0;
+    uint32_t kind = 0;
+    return (terminal && mem::rd(terminal + 0x28, open) && open) || (pause && mem::rd(pause + 0x30, kind) && kind);
+}
+
+bool gz_component_active(uintptr_t player, uint32_t index) {
+    uint32_t count = 0;
+    uint8_t flags = 0;
+    const uintptr_t components = mem::rdp(player + 0x68);
+    if (!components || !mem::rd(player + 0x60, count) || index >= count) return false;
+    const uintptr_t component = mem::rdp(components + index * sizeof(uintptr_t));
+    return component && mem::rd(component + 0x28, flags) && !(flags & 0x40);  // bit 6: suspended
+}
+
+void __fastcall hooked_gz_look(uintptr_t camera, uintptr_t player) {
+    const uintptr_t pitch = camera + kGzPitchOff, yaw = camera + kGzYawOff;
+    uint32_t flags = 0;
+    g_gz_riding = gz_component_active(player, kGzRideVehicle) || gz_component_active(player, kGzRideStryker);
+    if (mem::rd(camera + kGzFlagsOff, flags) && !(flags & 0x100000) && !gz_menu_open()) add_turn(camera, pitch, yaw, false);
+    g_original_gz_look(camera, player);  // adds the stick, wraps and limits both angles
+    after_look(camera, pitch, yaw, kGzLensOff, kGzFocalOff);
+}
+
 bool player_has_camera() {
     const ULONGLONG last = g_last_look.load();
     return last && GetTickCount64() - last < kLookTimeoutMs;
@@ -186,6 +235,13 @@ std::vector<uintptr_t> find(const char* pattern) {
     mem::parse_pattern(pattern, bytes, mask);
     const auto sections = mem::code_sections(reinterpret_cast<uintptr_t>(GetModuleHandleW(nullptr)));
     return mem::find_pattern(sections, bytes.data(), mask.data(), bytes.size());
+}
+
+// The address an instruction found by this pattern names, its distance at +3; 0 if not found once.
+uintptr_t named_address(const char* pattern) {
+    const auto hits = find(pattern);
+    int32_t rel = 0;
+    return hits.size() == 1 && mem::rd(hits[0] + 3, rel) ? hits[0] + 7 + rel : 0;
 }
 
 struct Hook {
@@ -212,6 +268,11 @@ Hook gun_hook() {
     return {reinterpret_cast<void*>(&hooked_gun<N>), reinterpret_cast<void**>(&g_original_gun[N])};
 }
 
+bool ground_zeroes() {
+    static const bool gz = GetModuleHandleW(L"MgsGroundZeroes.exe") != nullptr;
+    return gz;
+}
+
 double horizontal_fov(double focal) { return 2 * std::atan(kFrameHalf / focal) * 180 / std::numbers::pi; }
 
 class MgsvTppEngine final : public Engine {
@@ -220,18 +281,18 @@ public:
 
     bool detect(const std::wstring& exe_path) const override {
         const size_t slash = exe_path.find_last_of(L"\\/");
-        return _wcsicmp(exe_path.c_str() + slash + 1, L"mgsvtpp.exe") == 0;
+        const wchar_t* exe = exe_path.c_str() + slash + 1;
+        return _wcsicmp(exe, L"mgsvtpp.exe") == 0 || _wcsicmp(exe, L"MgsGroundZeroes.exe") == 0;
     }
 
     void configure() override {
         zoom_reference_ = fov::reference_setting();
+        if (ground_zeroes()) return;  // read_frame hooks it
         hook("camera look update", kLookPattern,
              {{reinterpret_cast<void*>(&hooked_look), reinterpret_cast<void**>(&g_original_look)}});
         hook("helicopter gun", kHelicopterGunPattern, {gun_hook<0>()});
         hook("stationary gun", kStationaryGunPattern, {gun_hook<1>(), gun_hook<2>()});
-        const auto vars = find(kVehicleIdPattern);
-        int32_t rel = 0;
-        if (vars.size() == 1 && mem::rd(vars[0] + 3, rel)) vars_ptr_ = vars[0] + 7 + rel;
+        vars_ptr_ = named_address(kVehicleIdPattern);
         log("mgsv_tpp: vehicle id %s", vars_ptr_ ? "found" : "not found (another build?): the on-foot view in vehicles too");
     }
     void settings_changed() override { zoom_reference_ = fov::reference_setting(); }
@@ -252,6 +313,7 @@ public:
     }
 
     EngineFrame read_frame() override {
+        if (ground_zeroes() && !gz_tried_ && fov::game_window_aspect() > 0) hook_ground_zeroes();
         EngineFrame f;
         f.in_game = player_has_camera();
         const bool vehicle = in_vehicle();
@@ -277,7 +339,19 @@ public:
     }
 
 private:
+    // Once the game has a window: Steam's DRM has decrypted the code by then.
+    void hook_ground_zeroes() {
+        gz_tried_ = true;
+        g_gz_terminal = named_address(kGzTerminalPattern);
+        g_gz_pause = named_address(kGzPausePattern);
+        log("mgsv_tpp: Ground Zeroes: iDroid state %s, pause state %s", g_gz_terminal ? "found" : "not found (gyro on in it)",
+            g_gz_pause ? "found" : "not found (gyro on in it)");
+        hook("Ground Zeroes camera look update", kGzLookPattern,
+             {{reinterpret_cast<void*>(&hooked_gz_look), reinterpret_cast<void**>(&g_original_gz_look)}});
+    }
+
     bool in_vehicle() const {
+        if (ground_zeroes()) return g_gz_riding;
         uint16_t id = 0;
         const uintptr_t vars = vars_ptr_ ? mem::rdp(vars_ptr_) : 0;
         return vars && mem::rd(vars + kVehicleIdOff, id) && is_vehicle(id);
@@ -295,6 +369,7 @@ private:
         return z;
     }
 
+    bool gz_tried_ = false;
     uintptr_t vars_ptr_ = 0;     // where the pointer to the script variables is, 0: not found
     double zoom_reference_ = 0;  // ZoomReferenceFOV= (horizontal degrees), 0: the default (focal 21)
 };
