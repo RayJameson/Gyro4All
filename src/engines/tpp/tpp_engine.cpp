@@ -93,47 +93,71 @@ std::atomic<bool> g_on_gun{false};
 
 Engine::FrameFn g_frame = nullptr;
 
-bool look_masked(uintptr_t camera) { return (*reinterpret_cast<uint32_t*>(camera + kLookMaskOff) & 3) != 0; }
+// Masked too if it can't be read: no turn then.
+bool look_masked(uintptr_t camera) {
+    uint32_t mask = 0;
+    return !mem::rd(camera + kLookMaskOff, mask) || (mask & 3) != 0;
+}
 
 // Right before the game adds the look to two angles: the gyro's turn. True: turned.
-bool add_turn(uintptr_t camera, float& pitch, float& yaw, bool gun) {
+bool add_turn(uintptr_t camera, uintptr_t pitch_at, uintptr_t yaw_at, bool gun) {
+    float pitch = 0, yaw = 0;
+    if (!mem::rd(pitch_at, pitch) || !mem::rd(yaw_at, yaw)) return false;
     if (g_last_look.exchange(GetTickCount64()) == 0)
         log("tpp: player camera %p on thread %lu", reinterpret_cast<void*>(camera), GetCurrentThreadId());
     g_on_gun = gun;
     const float turn_pitch = g_pending_pitch.exchange(0), turn_yaw = g_pending_yaw.exchange(0);
+    if (turn_pitch == 0 && turn_yaw == 0) return false;
     pitch += turn_pitch;
     yaw += turn_yaw;
-    return turn_pitch != 0 || turn_yaw != 0;
+    return mem::guarded_store(pitch_at, &pitch, sizeof pitch) && mem::guarded_store(yaw_at, &yaw, sizeof yaw);
 }
 
 // Right after it: what the log and the zoom compensation read.
-void after_look(uintptr_t camera, float pitch, float yaw) {
-    g_pitch = pitch;
-    g_yaw = yaw;
-    if (const uintptr_t lens = *reinterpret_cast<uintptr_t*>(camera + kLensOff))
-        g_focal = *reinterpret_cast<float*>(lens + kFocalOff);
+void after_look(uintptr_t camera, uintptr_t pitch_at, uintptr_t yaw_at) {
+    float value = 0;
+    if (mem::rd(pitch_at, value)) g_pitch = value;
+    if (mem::rd(yaw_at, value)) g_yaw = value;
+    const uintptr_t lens = mem::rdp(camera + kLensOff);
+    if (lens && mem::rd(lens + kFocalOff, value)) g_focal = value;
 }
 
 void __fastcall hooked_look(uintptr_t camera, float x, float y, float dt, void* pad) {
-    float& pitch = *reinterpret_cast<float*>(camera + kPitchOff);
-    float& yaw = *reinterpret_cast<float*>(camera + kYawOff);
-    if (!look_masked(camera) && add_turn(camera, pitch, yaw, false))
-        *reinterpret_cast<uint32_t*>(camera + kFlagsOff) |= 0x20;
+    const uintptr_t pitch = camera + kPitchOff, yaw = camera + kYawOff;
+    uint32_t flags = 0;
+    if (!look_masked(camera) && add_turn(camera, pitch, yaw, false) && mem::rd(camera + kFlagsOff, flags)) {
+        flags |= 0x20;
+        mem::guarded_store(camera + kFlagsOff, &flags, sizeof flags);
+    }
     g_original_look(camera, x, y, dt, pad);  // adds the stick or mouse, wraps and limits both angles
     after_look(camera, pitch, yaw);
+}
+
+// The player's slot while they aim the gun, else 0.
+uintptr_t aimed_slot(uintptr_t self, uint32_t player, const GunLayout& gun) {
+    const uintptr_t owner = mem::rdp(self + 0x38), slots = mem::rdp(self + kGunSlotsOff);
+    uint32_t first = 0;
+    if (!owner || !slots || !mem::rd(owner + kGunFirstOff, first)) return 0;
+    const uintptr_t slot = slots + uintptr_t(player - first) * gun.slot_size;
+    uint8_t aiming = 0;
+    return mem::rd(slot + gun.aiming, aiming) && (aiming & gun.aiming_mask) == gun.aiming_value ? slot : 0;
+}
+
+// The player camera, the way the game's gun functions get to it. 0: not found.
+uintptr_t gun_camera(uintptr_t self) {
+    uintptr_t at = mem::rdp(self + 8);
+    if (at) at = mem::rdp(at + 0x138);
+    if (at) at = mem::rdp(at + 0xB8);
+    return at ? at - 0x20 : 0;
 }
 
 template <size_t N>
 void __fastcall hooked_gun(uintptr_t self, uint32_t player, uint32_t event, void* data) {
     constexpr GunLayout gun = kGuns[N];
-    const auto ptr = [](uintptr_t at) { return *reinterpret_cast<uintptr_t*>(at); };
-    const uint32_t first = *reinterpret_cast<uint32_t*>(ptr(self + 0x38) + kGunFirstOff);
-    const uintptr_t slot = ptr(self + kGunSlotsOff) + uintptr_t(player - first) * gun.slot_size;
-    if (event != 0 || (*reinterpret_cast<uint8_t*>(slot + gun.aiming) & gun.aiming_mask) != gun.aiming_value)
-        return g_original_gun[N](self, player, event, data);  // event 0: the frame's update
-    const uintptr_t camera = ptr(ptr(ptr(self + 8) + 0x138) + 0xB8) - 0x20;  // the game's own way to it in this function
-    float& pitch = *reinterpret_cast<float*>(slot + gun.pitch);
-    float& yaw = *reinterpret_cast<float*>(slot + gun.yaw);
+    const uintptr_t slot = event == 0 ? aimed_slot(self, player, gun) : 0;  // event 0: the frame's update
+    const uintptr_t camera = slot ? gun_camera(self) : 0;
+    if (!camera) return g_original_gun[N](self, player, event, data);
+    const uintptr_t pitch = slot + gun.pitch, yaw = slot + gun.yaw;
     if (gun.keeps_look_mask || !look_masked(camera)) add_turn(camera, pitch, yaw, true);
     g_original_gun[N](self, player, event, data);  // adds the stick or mouse, wraps and limits both angles
     after_look(camera, pitch, yaw);
