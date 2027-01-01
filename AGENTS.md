@@ -138,7 +138,8 @@ Key rules:
   the gyro added to their angles. SteamStub exe: hooked on the first gyro frame.
 - `src/engines/mgsv/`: Fox Engine, x64 (object library `gyro_mgsv`): Metal Gear Solid V: The Phantom Pain. The player camera's look function
   hooked, and the mounted guns' state functions (found by code patterns), the gyro added to their pitch and yaw before the game adds the look; cars and
-  tanks have a view of their own. The gyro frame runs on a thread of its own.
+  tanks have a view of their own. The gyro frame runs on a thread of its own. Ground Zeroes (SteamStub exe: hooked once the game has a window): the
+  look function its three player cameras share, off in the iDroid and the pause menu.
 - `src/engines/chrome/`: Chrome Engine, 32-bit (object library `gyro_chrome`, x86 build only): Call of Juarez: Gunslinger.
   `PlayerDI`'s update hooked through its RTTI vtable, the gyro added to its angles. Bound in Blood: `PlayerBeingCoJ2`'s update, its look direction rotated. Call of Juarez (2006): the
   game's Java player through JNI (`java_view.cpp`).

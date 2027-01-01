@@ -93,7 +93,8 @@ binary of theirs is included.
   which also gather the findings of the two below.
 - **[tpp-mod](https://github.com/alicealys/tpp-mod)** by alicealys (GPL version 3): the player's mouse update, from which the
   camera's look function was traced.
-- **[MGS5VR](https://github.com/nikamigaming-create/MGS5VR)** (MIT License): the player camera object and its render camera.
+- **[MGS5VR](https://github.com/nikamigaming-create/MGS5VR)** (MIT License): the player camera object and its render camera;
+  in Ground Zeroes, the state of the iDroid and of the pause menu.
 
 ## Components inside `Gyro4AllManager.exe`
 

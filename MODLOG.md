@@ -3,6 +3,26 @@
 Goal: Controller gyro turns the real game camera in any single-player game (or multiplayer without anti cheat), without mouse emulation 
 or gyro to stick.
 
+## 2027-01-01: Metal Gear Solid V: Ground Zeroes (Steam, 1.0.0.5): in the `mgsv` module
+
+- `MgsGroundZeroes.exe`, Fox Engine, x64, Direct3D 11. **SteamStub DRM**: `.text` is encrypted on disk (entropy 8.00), so the code was read from the running
+  game, and the module hooks it once the game has a window. No anti-cheat found. None of The Phantom Pain's patterns match: an older camera.
+- **The look function: `exe+0x63CA20`, `void (camera, player)`**, shared by the three player cameras, slot 26 of their vtables: walking and cars
+  (`TppCameramanCameraPlugin`, `exe+0x16B3F20`), aiming (`TppNewTpsCameraPlugin`, `exe+0x16B4A40`), first person and binoculars
+  (`TppNewSubjectiveCameraPlugin`, `exe+0x16B5190`); the last two come to it through `exe+0x646330`. For each pad sample, `exe+0x62D900` adds the stick to
+  the angles, limits the pitch and wraps the yaw. The camera's rotation is built from the two angles right after (`exe+0x643040` for aiming).
+- Camera: pitch `+0x6D0` (down positive), yaw `+0x6D4` (left positive), float radians; pitch limits `+0x6E0`, `+0x6E4`; `+0x790` bit 20, the look isn't
+  taken; `+0xC0`, its parameters, the focal length at `+0x34`: 21 walking, 22 aiming, 32 in first person, 54, 108 and 360 in the binoculars.
+- Gate: the function also runs in menus. iDroid open: byte `[[exe+0x1E7E228]+0x7B0]+0x28`. Pause menu: uint32 `[[exe+0x1E07A28]+0x3E8]+0x30`, not 0. Both
+  offsets from MGS5VR (`docs/CREDITS.md`), seen changing in the running game.
+- **Vehicle view**: the player's component `0x63` (cars) or `0x64` (the Stryker) isn't suspended: bit 6 of the byte at `+0x28` of its entry, as in the game's
+  own `IsRidingVehicle` and `IsRidingStryker`. Components: table at player `+0x68`, count at `+0x60`.
+- `exe+0x646420` adds to the same angles, only with bit 12 of camera `+0x940`: the mouse's look, probably. Not hooked. `ChAroundCameraPlugin`
+  (`exe+0x322250`) is a dead end: no such camera exists in the running game.
+- In game (Linux, Proton, Steam Controller `28DE:1304` over its wireless puck, Steam Input on): aiming, binoculars, the iDroid and the pause menu, a
+  stationary gun (no hook of its own needed) and a car work.
+- Not checked: the Stryker, Windows, other controllers, Steam Input off.
+
 ## 2027-01-01: Metal Gear Solid V: The Phantom Pain (Steam, EN 1.0.15.4): new x64 module `mgsv`
 
 - Fox Engine, x64, Direct3D 11. Offsets from the exe base, read from the disassembly; starting points from PhantomRing, tpp-mod and MGS5VR
